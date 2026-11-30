@@ -24,7 +24,7 @@ Usage
   autofix.py list [--json]                 what can be fixed right now
   autofix.py fix ID [--project DIR] [--json]   apply one fix (as a person, from the dashboard or terminal)
   autofix.py auto [--project DIR ...] [--json]   apply the fixes the chosen mode allows (used by the daily check)
-  autofix.py undo HISTORY_ID [--json]      undo a fix
+  autofix.py undo HISTORY_ID [--force] [--json]   undo a fix (--force even if you edited the file since)
   autofix.py history [--json]
 Exit code: 0 ok, 1 a fix failed, 3 usage error / refused.
 """
@@ -57,8 +57,17 @@ PROTECTED = [HOME, DEST, os.path.join(HOME, ".ssh"), os.path.join(HOME, ".gnupg"
 # Exact file names that only the malware uses (searched 2 levels deep in these folders)
 MALWARE_NAMES = {"SvcHostUpdate.py", "SvcHostUpdate.js", "MicrosoftCLROptimization.vbs", "MicrosoftSystem64.exe"}
 NAME_ROOTS = ([os.environ.get(v, "") for v in ("TEMP", "APPDATA", "LOCALAPPDATA")] if IS_WIN else [])
-PROCESS_RE = re.compile(r"MicrosoftSystem64|SvcHostUpdate|MicrosoftCLROptimization|tg14xq|node(?:\.exe)?\"?\s+\S*\.(?:eot|woff2?|ttf|otf|llf)(?:\s|$)"
-                        r"|gh-token-monitor|kitty-monitor|bun_environment\.js|tanstack_runner\.js|router_runtime\.js", re.I)
+# Names the malware runs under. A process only counts when the program (or the script it runs) is called this - a command that
+# merely MENTIONS a name (a search, an editor, an assistant's prompt, ssh) never does.
+PROCESS_RE = re.compile(r"MicrosoftSystem64|SvcHostUpdate|MicrosoftCLROptimization|tg14xq|gh-token-monitor|kitty-monitor"
+                        r"|bun_environment\.js|tanstack_runner\.js|router_runtime\.js", re.I)
+EXACT_STEMS = {"microsoftsystem64", "svchostupdate", "microsoftclroptimization", "tg14xq", "gh-token-monitor", "kitty-monitor"}
+EXACT_FILES = {"bun_environment.js", "tanstack_runner.js", "router_runtime.js"}
+FONT_EXT = (".eot", ".woff", ".woff2", ".ttf", ".otf", ".llf")
+INTERPRETER_RE = re.compile(r"(?:node|nodejs|bun|deno|python[\d.]*|pythonw|py|ruby|perl|php|sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cscript|wscript)")
+# interpreter options that take a value, and ones after which there is no script file (code on the command line)
+VALUE_OPTS = {"-r", "--require", "--import", "--loader", "-W", "-X", "--experimental-loader"}
+CODE_OPTS = {"-c", "-e", "-p", "-m", "-pe", "--eval", "--print", "-command", "-encodedcommand"}
 # A command whose program is one of these only mentions a malware name (someone searching or reading), it isn't malware
 TEXT_TOOLS = {"grep", "egrep", "rg", "ag", "ack", "less", "more", "cat", "head", "tail", "vi", "vim", "nvim", "nano", "emacs", "code", "find", "findstr", "select-string"}
 # a shell started with -c only wraps another command (a terminal, an AI assistant, a script): what it runs is listed as its own
@@ -71,7 +80,10 @@ EDITOR_NAMES = {"Code": "VS Code", "Cursor": "Cursor", "Windsurf": "Windsurf"}
 def run(cmd, timeout=30):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
-        return r.returncode, (r.stdout or "").strip()
+        out = (r.stdout or "").strip()
+        if r.returncode != 0 and (r.stderr or "").strip():      # say why it failed: a bare "git config failed" can't be acted on
+            out = (out + "\n" + r.stderr.strip()).strip()
+        return r.returncode, out
     except (OSError, subprocess.SubprocessError) as e:
         return -1, str(e)
 
@@ -101,6 +113,11 @@ def check_movable(path):
     p = os.path.abspath(path)
     if not os.path.lexists(p):
         raise ValueError(f"{pretty(p)} no longer exists")
+    _check_place(p)
+
+
+def _check_place(p):
+    """The location rules of check_movable (the path itself need not exist): not protected, inside home / temp."""
     resolved = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
     if not os.path.islink(p):
         resolved = os.path.realpath(p)
@@ -236,7 +253,9 @@ def detect_paths():
 
 
 def detect_scripts():
-    """Loose scripts with malware markers in ~/Library/Application Support (how the dropper hid). Always asks."""
+    """Loose scripts in ~/Library/Application Support that carry this malware's own code (how the dropper hid). Always asks, and is
+    never part of the automatic modes: minified third-party code looks "obfuscated" too, so only a marker, a known hash or a
+    loader signature gets a script offered at all."""
     if not IS_MAC:
         return []
     root = os.path.join(HOME, "Library", "Application Support")
@@ -263,10 +282,11 @@ def detect_scripts():
                     text = f.read(5_000_000)
             except OSError:
                 continue
-            if cr.marker_hits(text) or cr.looks_obfuscated(text):
+            known = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest() in getattr(cr, "KNOWN_HASHES", ())
+            if cr.marker_hits(text) or known or cr.loader_reason(text, freeform=True):
                 out.append(fix("path:" + short(e.path), "quarantine", f"Quarantine {pretty(e.path)}",
                                "A script with this malware's code, hidden among app files.", False, e.path,
-                               [f"move {pretty(e.path)} to quarantine (not deleted, can be restored)"], clean=True))
+                               [f"move {pretty(e.path)} to quarantine (not deleted, can be restored)"], clean=False))
     return out
 
 
@@ -274,7 +294,7 @@ def list_processes():
     """[(pid, command line)] of every process."""
     if IS_WIN:
         code, out = run(["powershell", "-NoProfile", "-Command",
-                         "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.Name) $($_.CommandLine)\" }"], timeout=60)
+                         "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$(if ($_.CommandLine) { $_.CommandLine } else { $_.Name })\" }"], timeout=60)
         rows = [l.split("\t", 1) for l in out.splitlines() if "\t" in l]
     else:
         code, out = run(["ps", "-axo", "pid=,args="])
@@ -289,12 +309,113 @@ def is_shell_wrapper(program, cmd):
     return re.search(r"\s-[a-z]*c(?:\s|$)|\s/[ck](?:\s|$)", cmd[len(cmd.split()[0]):], re.I) is not None
 
 
+_PATH_END = re.compile(r"\s(?=-|/|~|[A-Za-z]:[\\/])")
+
+
+def _split_command(cmd):
+    """(program path, [arguments]) of a `ps` line. An absolute program path may contain spaces ("Application Support")."""
+    cmd = cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        prog, rest = (cmd[1:end], cmd[end + 1:]) if end > 0 else (cmd[1:], "")
+    elif re.match(r"(?:/|[A-Za-z]:[\\/]|~)", cmd):
+        cut = _PATH_END.search(cmd, 1)
+        prog = cmd[:cut.start()] if cut else cmd
+        first = prog.split(None, 1)[0]
+        if len(first) < len(prog) and (_base(first).lower() == "env" or INTERPRETER_RE.fullmatch(_base(first).lower().replace(".exe", ""))):
+            prog = first                                    # `/usr/bin/node app.js`: the spaces after an interpreter are not part of its path
+        rest = cmd[len(prog):]
+    else:
+        parts = cmd.split(None, 1)
+        prog, rest = (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
+    return prog, [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', rest)]
+
+
+def _base(path):
+    return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _odd_place(path):
+    """A hidden folder or a temp / app-data folder: where malware hides, and ordinary programs rarely live."""
+    p = path.replace("\\", "/")
+    if any(x.startswith(".") and x not in (".", "..") for x in p.split("/")[:-1] if x):
+        return True
+    low = p.lower()
+    tmp = tempfile.gettempdir().replace("\\", "/").lower().rstrip("/") + "/"
+    return low.startswith(tmp) or any(m in low for m in ("/tmp/", "/var/tmp/", "/dev/shm/", "/temp/", "/appdata/"))
+
+
+def _name_hit(path):
+    """True when the file `path` is one the malware uses: exactly one of its names, or a name that looks like it AND sits in a
+    hidden / temp folder."""
+    name = _base(path).lower()
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    if name in EXACT_FILES or stem in EXACT_STEMS or name in EXACT_STEMS:
+        return True
+    return PROCESS_RE.search(name) is not None and _odd_place(path)
+
+
+def running_target(cmd):
+    """The file a process is really running: its own program, or the script it was given. None when it only runs code typed on
+    the command line (`python -c`, `node -e`), or its arguments are just text."""
+    prog, args = _split_command(cmd)
+    if _base(prog).lower() == "env":                         # `env node x.js`
+        while args and (args[0].startswith("-") or "=" in args[0]):
+            args = args[1:]
+        if not args:
+            return None
+        prog, args = args[0], args[1:]
+    name = _base(prog).lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if name.endswith(ext):
+            name = name[:-len(ext)]
+    if not INTERPRETER_RE.fullmatch(name):
+        return prog                                          # a program run directly
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.lower() in CODE_OPTS:
+            return None
+        if a in VALUE_OPTS:
+            i += 2
+            continue
+        if a.startswith("-") or (name in ("pwsh", "powershell", "cscript", "wscript") and a.startswith("/")):
+            i += 1
+            continue
+        return a
+    return None
+
+
+def is_malware_process(cmd):
+    """Does this command line run one of the malware's files? Looks only at the program and its script, never at other text."""
+    parts = cmd.split()
+    program = os.path.basename(parts[0] if parts else "").lower().replace(".exe", "")
+    if not parts or program in TEXT_TOOLS or is_shell_wrapper(program, cmd):
+        return False
+    target = running_target(cmd)
+    if not target:
+        return False
+    if _name_hit(target):
+        return True
+    prog, _ = _split_command(cmd)
+    # node running a font / dictionary file: the disguised-payload trick
+    return _base(prog).lower().replace(".exe", "") in ("node", "nodejs", "bun") and target.lower().endswith(FONT_EXT)
+
+
+def process_command(pid):
+    """The command line of one process right now, or None when it has gone."""
+    if IS_WIN:
+        code, out = run(["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"], timeout=30)
+    else:
+        code, out = run(["ps", "-p", str(int(pid)), "-o", "args="])
+    return out.strip() if code == 0 and out.strip() else None
+
+
 def detect_processes(processes=None):
     me = {os.getpid(), os.getppid()}
     out = []
     for pid, cmd in (processes if processes is not None else list_processes()):
-        program = os.path.basename((cmd.split() or [""])[0]).lower().replace(".exe", "")
-        if pid in me or pid <= 1 or "autofix" in cmd or program in TEXT_TOOLS or is_shell_wrapper(program, cmd) or not PROCESS_RE.search(cmd):
+        if pid in me or pid <= 1 or not is_malware_process(cmd):
             continue
         out.append(fix(f"process:{pid}:{short(cmd)}", "process", f"Stop malware process {pid}", cmd[:160], False, str(pid),
                        [f"stop process {pid}: {cmd[:120]}"], undo=False, clean=True))
@@ -328,6 +449,9 @@ def detect_projects(folders):
 QUARANTINE_RULES = {"fake-font", "disguised-payload", "worm-file", "implant-file", "worm-script", "known-payload", "hex-dropper",
                     "autorun-payload", "pth-autorun", "git-hook", "vscode-autorun", "vscode-settings", "ai-agent-config",
                     "campaign-marker", "invisible-code", "remote-code", "image-payload", "workflow", "devcontainer", "ai-cli-abuse"}
+# Findings that exist only because of a detection-list entry (a marker, host or IP): a list can be wrong, so these are never
+# removed automatically or in "remove malware too" mode. A person may still press the button.
+ASK_ONLY_RULES = {"feed-indicator"}
 NEVER_QUARANTINE = {"package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", ".gitignore"}
 CUT = {"hidden-code": "hidden", "gitignore-worm": "gitignore", "install-script": "scripts", "worm-loader": "scripts",
        "ai-cli-abuse": "scripts", "ai-instructions": "invisible", "campaign-marker": None}
@@ -377,6 +501,9 @@ def detect_project_cleanups(folders):
                 out.append(fix(f"clean:{short(path + rule)}", "clean-file", titles[cut], detail, False, path,
                                [f"edit {where}: remove only the malicious part", "the original is kept in quarantine (undo restores it)"],
                                clean=True, how=cut))
+            elif rule in ASK_ONLY_RULES and name not in NEVER_QUARANTINE:
+                out.append(fix(f"clean:{short(path + rule)}", "quarantine", f"Quarantine {where}", detail, False, path,
+                               [f"move {where} to quarantine (not deleted, can be restored)"], clean=False))
             elif rule in QUARANTINE_RULES and name not in NEVER_QUARANTINE:
                 out.append(fix(f"clean:{short(path + rule)}", "quarantine", f"Quarantine {where}", detail, False, path,
                                [f"move {where} to quarantine (not deleted, can be restored)"], clean=True))
@@ -453,6 +580,38 @@ def _stop_autostart(path):
         run(["systemctl", "--user", "disable", "--now", os.path.basename(path)])
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_file_atomic(path, data, mode=None):
+    """Replace `path` with `data` via a temp file in the same folder, so a crash never leaves half a file. Keeps the file's mode
+    (or uses `mode`) and writes through a symlink instead of replacing it."""
+    real = os.path.realpath(path)
+    if mode is None:
+        try:
+            mode = os.stat(real).st_mode & 0o7777
+        except OSError:
+            mode = 0o600
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=os.path.basename(real) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def quarantine(path, reason):
     check_movable(path)
     _stop_autostart(path)
@@ -460,8 +619,7 @@ def quarantine(path, reason):
     os.makedirs(folder, mode=0o700)
     sha = None
     if os.path.isfile(path) and not os.path.islink(path):
-        with open(path, "rb") as f:
-            sha = hashlib.sha256(f.read()).hexdigest()
+        sha = _sha256_file(path)
     target = os.path.join(folder, "item")
     shutil.move(path, target)
     modes = _neutralise(target)
@@ -489,9 +647,10 @@ def _apply(f, projects):
             raise ValueError("the settings file has comments — edit it by hand")
         backup = _backup(path)
         d.update(EDITOR_FIX)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(d, indent=4, ensure_ascii=False) + "\n")
-        return {"backup": backup, "path": path}
+        data = (json.dumps(d, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+        _write_file_atomic(path, data)
+        return {"backup": backup, "path": path, "after_sha256": hashlib.sha256(data).hexdigest(),
+                "mode": (os.stat(backup).st_mode & 0o7777) if backup else None}
     if kind == "npm":
         npm = npm_path()
         _, before = run([npm, "config", "get", "ignore-scripts"])
@@ -510,23 +669,48 @@ def _apply(f, projects):
     if kind == "clean-file":
         return clean_file(f["target"], f["how"], f["title"])
     if kind == "process":
-        pid = int(f["target"])
-        if IS_WIN:
-            code, out = run(["taskkill", "/PID", str(pid), "/F"])
-            if code != 0:
-                raise ValueError(out or "could not stop the process")
-        else:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(20):
-                time.sleep(0.1)
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    break
-            else:
-                os.kill(pid, signal.SIGKILL)
-        return {"pid": pid}
+        return _stop_process(int(f["target"]), f["id"].split(":")[-1])
     raise ValueError("unknown fix")
+
+
+def _still_that_process(pid, want):
+    cmd = process_command(pid)
+    if cmd is None:
+        raise ValueError("that process has already stopped")
+    if short(cmd) != want or not is_malware_process(cmd):
+        raise ValueError(f"process {pid} is not the one that was found any more (the number was reused) - left alone")
+
+
+def _stop_process(pid, want):
+    """Stop a process, after reading it again: the number may belong to something else by now."""
+    _still_that_process(pid, want)
+    if IS_WIN:
+        code, out = run(["taskkill", "/PID", str(pid), "/F"])
+        if code != 0:
+            raise ValueError(out or "could not stop the process")
+        return {"pid": pid}
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(20):
+        time.sleep(0.1)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        if _reaped(pid):
+            break
+    else:
+        _still_that_process(pid, want)
+        os.kill(pid, signal.SIGKILL)
+    return {"pid": pid}
+
+
+def _reaped(pid):
+    """A child that has exited but is not collected yet still answers kill(pid, 0); count it as gone."""
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == pid
+    except OSError:
+        return False
 
 
 def _cut(text, how, cr):
@@ -560,31 +744,77 @@ def clean_file(path, how, reason):
     """Cut the malicious part out of a file. The original goes to quarantine first, so undo can put it back."""
     if os.path.islink(path) or not os.path.isfile(path):
         raise ValueError(f"{pretty(path)} is not a regular file any more")
-    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as fh:
-        text = fh.read()
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text = raw.decode("utf-8", "surrogateescape")
     new = _cut(text, how, load_checkrepo())
     if new == text:
         raise ValueError(f"nothing left to remove in {pretty(path)}")
+    mode = os.stat(path).st_mode & 0o7777
     folder = os.path.join(QUARANTINE, time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))
     os.makedirs(folder, mode=0o700)
     backup = os.path.join(folder, "item")
     shutil.copy2(path, backup)
     os.chmod(backup, 0o600)
+    data = new.encode("utf-8", "surrogateescape")
+    after = hashlib.sha256(data).hexdigest()
     write_json(os.path.join(folder, "manifest.json"), {"original": path, "reason": reason, "time": time.time(), "edited": True,
-                                                       "sha256": hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()})
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
-        fh.write(new)
-    return {"backup": backup, "path": path, "folder": folder}
+                                                       "sha256": hashlib.sha256(raw).hexdigest(), "after_sha256": after, "mode": mode})
+    if _sha256_file(path) != hashlib.sha256(raw).hexdigest():
+        raise ValueError(f"{pretty(path)} changed while it was being cleaned - nothing was edited")
+    _write_file_atomic(path, data, mode)
+    return {"backup": backup, "path": path, "folder": folder, "after_sha256": after, "mode": mode}
 
 
 def _history():
     return read_json(HISTORY, [])
 
 
+class _Lock:
+    """A lock between processes (the dashboard's threads and the daily check) around reading and rewriting fixes.json. The system
+    drops it by itself if a process dies, so it can't get stuck."""
+    path = os.path.join(DEST, "fixes.lock")
+
+    def __init__(self, timeout=30):
+        self.timeout, self.fd = timeout, None
+
+    def __enter__(self):
+        os.makedirs(DEST, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        end = time.time() + self.timeout
+        while True:
+            try:
+                if IS_WIN:
+                    import msvcrt
+                    msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() > end:
+                    os.close(self.fd)
+                    raise OSError("another fix is running right now - try again in a moment")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        try:
+            if IS_WIN:
+                import msvcrt
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
 def _record(entry):
-    hist = _history()
-    hist.append(entry)
-    write_json(HISTORY, hist[-500:])
+    with _Lock():
+        hist = _history()
+        hist.append(entry)
+        write_json(HISTORY, hist[-500:])
 
 
 def apply(fix_id, how="manual", projects=()):
@@ -627,38 +857,105 @@ def apply_auto(projects=()):
     return done
 
 
-def undo(entry_id):
-    hist = _history()
-    entry = next((e for e in hist if e["id"] == entry_id), None)
-    if entry is None or not entry.get("ok") or entry.get("undone_at") or not entry.get("undoable"):
-        raise LookupError("this fix can't be undone")
-    u, kind = entry.get("undo") or {}, entry["kind"]
-    if kind == "quarantine":
-        item = os.path.join(u["folder"], "item")
-        if os.path.lexists(u["original"]):
-            raise ValueError(f"{pretty(u['original'])} exists again — move it away first")
-        os.makedirs(os.path.dirname(u["original"]), exist_ok=True)
-        for rel, mode in (u.get("modes") or {}).items():
-            try:
-                os.chmod(item if rel == "." else os.path.join(item, rel), mode)
-            except OSError:
-                pass
-        shutil.move(item, u["original"])
-    elif kind == "clean-file":
-        shutil.copy2(u["backup"], u["path"])
-    elif kind == "editor":
-        if u.get("backup"):
-            shutil.copy2(u["backup"], u["path"])
-        elif os.path.exists(u["path"]):
-            os.remove(u["path"])                     # the file didn't exist before the fix
-    elif kind == "npm":
-        npm = npm_path()
-        run([npm, "config", "set", "ignore-scripts", u["before"]] if u.get("before") in ("true", "false") else [npm, "config", "delete", "ignore-scripts"])
-    elif kind == "hooks":
-        run(["git", "config", "--global", "core.hooksPath", u["before"]] if u.get("before") else ["git", "config", "--global", "--unset", "core.hooksPath"])
-    entry["undone_at"] = time.time()
-    write_json(HISTORY, hist)
-    return entry
+def _under(path, root):
+    return _inside(os.path.realpath(path), os.path.realpath(root))
+
+
+def _need_str(value, what):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"the fix history has a damaged entry ({what}) - refusing to act on it")
+    return value
+
+
+def _checked_original(path):
+    """A place a fix may put a file back: absolute, and passing the same rules as moving something away."""
+    path = _need_str(path, "path")
+    if not os.path.isabs(path):
+        raise ValueError("the fix history has a damaged entry (path) - refusing to act on it")
+    _check_place(os.path.abspath(path))
+    return path
+
+
+def _checked_backup(path):
+    """A backup the kit made: inside the quarantine folder and a plain file."""
+    path = _need_str(path, "backup")
+    if not os.path.isabs(path) or not _under(path, QUARANTINE) or os.path.islink(path) or not os.path.isfile(path):
+        raise ValueError("the fix history points outside the quarantine folder - refusing to act on it")
+    return path
+
+
+def _unchanged(path, expected, backup, force):
+    """Refuse to overwrite a file the person edited after the fix (unless forced)."""
+    if force:
+        return
+    if not expected:
+        raise ValueError("This fix was made by an older version that did not note what the file looked like, so undo can't tell "
+                         f"whether you changed it since. Copy: {backup or 'the backup in ~/.checkrepo/quarantine'}")
+    if os.path.lexists(path) and (os.path.islink(path) or _sha256_file(path) != expected):
+        raise ValueError(f"You changed this file after the fix, so undo would lose your changes. Copy: {backup or 'no backup was made'}")
+
+
+def undo(entry_id, force=False):
+    """Undo a fix. A history entry is checked before anything is touched (the file is only a record, it could be forged), and a
+    file edited since the fix is not overwritten unless force=True (only ever asked for explicitly, never by default)."""
+    with _Lock():
+        hist = _history()
+        entry = next((e for e in hist if isinstance(e, dict) and e.get("id") == entry_id), None)
+        if entry is None or not entry.get("ok") or entry.get("undone_at") or not entry.get("undoable"):
+            raise LookupError("this fix can't be undone")
+        u, kind = entry.get("undo"), entry.get("kind")
+        if not isinstance(u, dict):
+            raise ValueError("the fix history has a damaged entry - refusing to act on it")
+        if kind == "quarantine":
+            folder = _need_str(u.get("folder"), "folder")
+            if not os.path.isabs(folder) or not _under(folder, QUARANTINE) or os.path.realpath(folder) == os.path.realpath(QUARANTINE):
+                raise ValueError("the fix history points outside the quarantine folder - refusing to act on it")
+            original = _checked_original(u.get("original"))
+            item = os.path.join(folder, "item")
+            if not os.path.lexists(item):
+                raise ValueError("the quarantined copy is gone")
+            if os.path.lexists(original):
+                raise ValueError(f"{pretty(original)} exists again — move it away first")
+            os.makedirs(os.path.dirname(original), exist_ok=True)
+            modes = u.get("modes") or {}
+            if not isinstance(modes, dict):
+                raise ValueError("the fix history has a damaged entry (modes) - refusing to act on it")
+            for rel, mode in modes.items():
+                parts = rel.replace("\\", "/").split("/") if isinstance(rel, str) else [".."]
+                if rel != "." and (os.path.isabs(rel) or ".." in parts) or not isinstance(mode, int) or isinstance(mode, bool):
+                    raise ValueError("the fix history has a damaged entry (modes) - refusing to act on it")
+            for rel, mode in modes.items():
+                try:
+                    os.chmod(item if rel == "." else os.path.join(item, rel), mode & 0o7777)
+                except OSError:
+                    pass
+            shutil.move(item, original)
+        elif kind in ("clean-file", "editor"):
+            path = _checked_original(u.get("path"))
+            if kind == "editor" and os.path.realpath(path) not in {os.path.realpath(p) for _, p in editor_settings()}:
+                raise ValueError("the fix history names a file that is not an editor settings file - refusing to act on it")
+            backup = _checked_backup(u["backup"]) if u.get("backup") else None
+            if kind == "clean-file" and not backup:
+                raise ValueError("the backup of this file is gone")
+            _unchanged(path, u.get("after_sha256"), backup, force)
+            mode = u.get("mode") if isinstance(u.get("mode"), int) and not isinstance(u.get("mode"), bool) else None
+            if backup:
+                with open(backup, "rb") as fh:
+                    _write_file_atomic(path, fh.read(), (mode & 0o7777) if mode is not None else 0o600)
+            elif os.path.lexists(path):
+                os.remove(path)                      # the file didn't exist before the fix
+        elif kind == "npm":
+            npm = npm_path()
+            run([npm, "config", "set", "ignore-scripts", u["before"]] if u.get("before") in ("true", "false") else [npm, "config", "delete", "ignore-scripts"])
+        elif kind == "hooks":
+            before = u.get("before")
+            run(["git", "config", "--global", "core.hooksPath", before] if isinstance(before, str) and before and "\0" not in before
+                else ["git", "config", "--global", "--unset", "core.hooksPath"])
+        else:
+            raise ValueError("the fix history has a damaged entry - refusing to act on it")
+        entry["undone_at"] = time.time()
+        write_json(HISTORY, hist)
+        return entry
 
 
 def history():
@@ -700,7 +997,7 @@ def main(argv):
                 print(f"  🔧 fixed automatically: {e['title']}" + ("" if e["ok"] else f" — FAILED: {e.get('error')}") + ("  (undo in the dashboard)" if e["ok"] and e["undoable"] else ""))
             return 0 if all(e["ok"] for e in done) else 1
         if cmd == "undo" and len(args) > 1:
-            e = undo(args[1])
+            e = undo(args[1], force="--force" in args)
             if say:
                 say(e)
             else:

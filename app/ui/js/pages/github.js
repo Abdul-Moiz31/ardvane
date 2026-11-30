@@ -3,7 +3,7 @@
 // Both are done by scanner scripts the command line runs too (github_protect.py, report_owner.py); this page asks
 // before anything is changed, and shows exactly what will be sent.
 import { api } from '../api.js';
-import { h, button, card, banner, pageHead, pill, busy } from '../dom.js';
+import { h, button, card, banner, pageHead, pill, busy, switchEl } from '../dom.js';
 import { icon } from '../icons.js';
 import { modal, closeModal, toast, showError, errorText } from '../feedback.js';
 import { plural } from '../format.js';
@@ -11,6 +11,14 @@ import { S, rerender } from '../store.js';
 
 /** @type {number|null} */
 let poller = null;
+
+/** @param {number} t seconds since 1970 @returns {string} */
+function ago(t) {
+  const mins = Math.max(0, Math.round((Date.now() / 1000 - t) / 60));
+  if (mins < 2) return 'just now';
+  if (mins < 120) return `${mins} minutes ago`;
+  return `${Math.round(mins / 60)} hours ago`;
+}
 
 export function renderGithub() {
   if (S.ghBranches === undefined) { S.ghBranches = null; loadBranches(); }
@@ -37,12 +45,23 @@ function protectCard() {
   const intro = h('p', { class: 'help', text: 'The PolinRider worm force-pushes into every repository a stolen token can reach. A GitHub ruleset that blocks force pushes turns that into a refused push. Ardvane adds one to the default branch, for you to review first, and can take it off again.' });
   /** @type {(Node|null)[]} */
   const body = [h('div', { class: 'card-pad stack' }, intro)];
+  const unchecked = /** @type {any[]} */ (b.unchecked || []);
   if (!b.audited) {
-    body.push(h('div', { class: 'card-pad' }, banner('info', 'info', 'Run a scan with the GitHub check on first',
-      'Ardvane finds which of your repositories are open to force pushes while it checks your GitHub account. Turn that check on in Settings, then scan.',
+    body.push(h('div', { class: 'card-pad' }, banner('info', 'info', b.other_account ? 'The last check was for a different GitHub account' : 'Nothing has been checked yet',
+      'Ardvane finds which of your repositories are open to force pushes while it checks your GitHub account, and no check has run' + (b.other_account ? ' for this account' : ' yet') + '. Turn the GitHub check on in Settings, then scan.',
       button('Open Scan', () => { location.hash = '#scan'; }, 'btn-primary', 'radar'))));
-  } else if (!exposed.length && !done.length) {
-    body.push(h('div', { class: 'card-pad' }, banner('ok', 'shieldCheck', 'No repository is open to force pushes', 'The last GitHub check found every repository you administer already blocks them.')));
+  } else if (!exposed.length && !unchecked.length && !done.length) {
+    body.push(h('div', { class: 'card-pad' }, banner('ok', 'shieldCheck', 'No repository is open to force pushes', `The last GitHub check (${ago(b.audited)}) found every repository you administer already blocks them.`)));
+  } else if (!exposed.length && unchecked.length) {
+    body.push(h('div', { class: 'card-pad' }, banner('warn', 'alert', 'No repository was found open, but some could not be checked',
+      `The last GitHub check (${ago(b.audited)}) could not read the protection of ${plural(unchecked.length, 'repository', 'repositories')}, so they are not counted as protected.`)));
+  }
+  if (b.audited && unchecked.length) {
+    body.push(h('div', { class: 'section-head', text: 'Not checked' }));
+    body.push(h('div', { class: 'list' }, unchecked.slice(0, 20).map(r => h('div', { class: 'list-row' },
+      h('div', { class: 'row-icon warn' }, icon('alert')),
+      h('div', { class: 'grow' }, h('div', { class: 'title mono', text: r.repo }), h('div', { class: 'desc', text: `Not checked: ${r.reason}` }))))));
+    if (unchecked.length > 20) body.push(h('div', { class: 'card-pad help', text: `…and ${unchecked.length - 20} more.` }));
   }
   if (exposed.length) {
     body.push(h('div', { class: 'list' }, exposed.map(r => h('div', { class: 'list-row' },
@@ -57,7 +76,7 @@ function protectCard() {
     body.push(h('div', { class: 'section-head', text: 'Protected by Ardvane' }));
     body.push(h('div', { class: 'list' }, done.map(r => h('div', { class: 'list-row' },
       h('div', { class: 'row-icon ok' }, icon('shieldCheck')),
-      h('div', { class: 'grow' }, h('div', { class: 'title mono', text: r.repo }), h('div', { class: 'desc', text: `Force pushes and deleting the default branch are blocked (added ${r.added})` })),
+      h('div', { class: 'grow' }, h('div', { class: 'title mono', text: r.repo }), h('div', { class: 'desc', text: `Force pushes and deleting the default branch are blocked${r.tags_id ? ', and tags can\'t be rewritten or deleted' : ''} (added ${r.added})` })),
       button('Undo', () => undo(r.repo), 'btn-sm btn-ghost', 'refresh')))));
   }
   if (b.err) body.push(h('div', { class: 'card-pad' }, banner('warn', 'alert', 'Couldn\'t read the last check', b.err)));
@@ -66,9 +85,10 @@ function protectCard() {
 
 /** @param {any[]} repos */
 function confirmProtect(repos) {
+  let tags = false;
   const go = button(repos.length === 1 ? 'Add the ruleset' : `Add to ${repos.length} repositories`, () => busy(go, async () => {
     try {
-      const r = await api('/api/github/branches', { action: 'protect', repos: repos.map(x => x.repo) });
+      const r = await api('/api/github/branches', { action: 'protect', repos: repos.map(x => x.repo), tags });
       S.ghBranches = r;
       closeModal();
       const ok = r.results.filter(/** @param {any} x */ x => x.status === 'protected' || x.status === 'already').length;
@@ -86,6 +106,9 @@ function confirmProtect(repos) {
       h('li', { text: 'refuses deleting the default branch' }),
       h('li', { text: 'has no exceptions, not even for you. Normal pushes and pull requests work as before' })),
     h('p', { class: 'help', text: 'Someone holding a token with admin rights on the repository can still remove the ruleset; that takes an extra step, shows in the repository\'s audit log, and the next Ardvane check lists the repository as open again. If you later push a cleaned history from the History page, undo the ruleset first (a clean-up is a force push) and add it back afterwards. Private repositories need a paid GitHub plan for rulesets.' }),
+    h('label', { class: 'row', style: 'margin-top: 14px; align-items: flex-start; gap: 12px' }, switchEl(false, ev => { tags = /** @type {HTMLInputElement} */ (ev.target).checked; }, 'Also stop release tags being rewritten or deleted'),
+      h('span', {}, h('strong', { text: 'Also stop release tags being rewritten or deleted' }),
+        h('div', { class: 'help', text: 'Off by default: some projects move a tag on purpose (a floating v1), and that step would be refused. Attackers rewrite release tags to make a trusted version run their code.' }))),
     repos.length > 1 ? h('ul', { class: 'change-list mono' }, repos.slice(0, 8).map(r => h('li', { text: r.repo })), repos.length > 8 ? h('li', { text: `…and ${repos.length - 8} more` }) : null) : null],
     [button('Cancel', () => closeModal(), 'btn-ghost'), go]);
 }
@@ -180,7 +203,7 @@ function confirmIssue(r) {
     try {
       const out = await api('/api/github/issue', { confirm: field.value.trim() });
       closeModal();
-      modal('Issue opened', [h('p', {}, 'The owner was notified by GitHub. ', out.url ? h('a', { href: out.url, target: '_blank', rel: 'noopener', text: out.url }) : null)],
+      modal(out.already ? 'Already opened' : 'Issue opened', [h('p', {}, out.already ? 'An issue was already opened in this repository, so no second one was made: ' : 'The owner was notified by GitHub. ', out.url ? h('a', { href: out.url, target: '_blank', rel: 'noopener', text: out.url }) : null)],
         [button('Close', () => closeModal(), 'btn-primary')]);
     } catch (e) { closeModal(); showError(e); }
   }), 'btn-danger-solid', 'github', { disabled: '' });

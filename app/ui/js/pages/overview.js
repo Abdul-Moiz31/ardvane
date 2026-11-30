@@ -22,6 +22,7 @@ export function renderOverview() {
     pageHead('Overview', 'Your computer\'s security at a glance.'),
     statusBar(),
     updateBanner(),
+    ...healthBanners(),
     blockedFolders(),
     githubHint(),
     kpis(),
@@ -55,6 +56,37 @@ function githubHint() {
   return banner('ok', 'github', `Check GitHub @${S.ghLogin} too?`,
     'The worm spreads through your GitHub access. Ardvane can audit the account (runners, deploy keys, webhooks, force-push exposure) and scan recently pushed repositories, live while a scan runs. Your token stays inside the GitHub CLI.',
     h('div', { class: 'row' }, on, later));
+}
+
+const HEALTH_TEXT = {
+  daily_stale: (/** @type {any} */ h) => ['The daily check has stopped running',
+    `The daily check last ran ${plural(h.days_since, 'day')} ago. Open Protection to check it is still switched on.`],
+  hostcheck_failed: () => ['The last daily check could not check this computer\'s settings',
+    'The check for startup items, shell profiles and editor settings did not run, so only part of the computer was looked at. Run a scan now, and update Ardvane if this keeps happening.'],
+  feed_old: (/** @type {any} */ h) => ['The list of known malware is out of date',
+    `The detection list on this computer is ${plural(h.feed.age_days, 'day')} old, so newer malware may not be recognised. Turn on detection updates in Settings, or run "ardvane update-detections".`],
+};
+
+/** Today as YYYY-MM-DD, for "hide this until tomorrow". */
+function today() { return new Date().toISOString().slice(0, 10); }
+
+/** @param {string} code */
+function healthDismissed(code) {
+  try { return localStorage.getItem('ardvane-health-' + code) === today(); } catch (e) { return false; }
+}
+
+/** Banners for a checking that has quietly stopped working: the daily check not running, skipped computer checks, an old detection list. */
+function healthBanners() {
+  const hl = S.data.protection.health;
+  if (!hl || !hl.problems || (S.scan && S.scan.running)) return [];
+  return hl.problems.filter(/** @param {string} c */ c => HEALTH_TEXT[/** @type {keyof typeof HEALTH_TEXT} */ (c)] && !healthDismissed(c)).map(/** @param {string} c */ c => {
+    const [title, text] = HEALTH_TEXT[/** @type {keyof typeof HEALTH_TEXT} */ (c)](hl);
+    const act = c === 'daily_stale' ? button('Open Protection', () => { location.hash = '#protection'; }, 'btn-primary', 'shield')
+      : c === 'feed_old' ? button('Open Settings', () => { location.hash = '#settings'; }, 'btn-primary', 'refresh')
+        : button('Scan now', () => startScan(), 'btn-primary', 'play');
+    const hide = button('Hide for today', () => { try { localStorage.setItem('ardvane-health-' + c, today()); } catch (e) { /* ignore */ } rerender(); }, 'btn-ghost');
+    return banner('warn', 'warn', title, text, h('div', { class: 'row' }, act, hide));
+  });
 }
 
 /** A newer Ardvane: what's new, and one button to update. */
@@ -97,6 +129,11 @@ function blockedFolders() {
 // ------------------------------------------------------------------------------------------------ status
 function statusBar() {
   const st = heroState(), r = latestResult(), sc = S.scan, rt = S.data.protection.routine;
+  const hl = S.data.protection.health;
+  if (st.tone === 'ok' && hl && hl.problems && hl.problems.length) {     // never say "protected" while the checking itself is broken
+    st.tone = 'warn'; st.title = 'No problems found, but the checking is not fully working';
+    st.text = 'See the notices below: part of this computer may not have been checked recently.';
+  }
   const actions = h('div', { class: 'status-actions' });
   if (sc && sc.running) {
     actions.append(button('View progress', () => { location.hash = '#scan'; }, 'btn-primary', 'radar'));
@@ -117,7 +154,7 @@ function statusBar() {
     detail = h('div', { class: 'hero-meta' },
       h('span', {}, icon('clock'), r ? `Last ${r.kind === 'scan' ? 'scan' : 'daily check'} ${fmtTime(r.time)}` : 'Never scanned'),
       h('span', {}, icon('refresh'), rt.on ? `Daily check at ${rt.time}` : 'Daily check off'),
-      h('span', {}, icon('lock'), 'Nothing leaves this computer'));
+      h('span', {}, icon('lock'), 'No account, no telemetry'));
   }
   return h('div', { class: 'hero status tone-' + st.tone + (sc && sc.running ? ' scanning' : '') },
     h('div', { class: 'hero-icon' }, icon(st.icon)),

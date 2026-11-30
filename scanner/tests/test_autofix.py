@@ -162,7 +162,7 @@ class Processes(unittest.TestCase):
                 (5002, "bash -lc \"cat notes-about-SvcHostUpdate.txt\""), (5003, "cmd.exe /c echo MicrosoftSystem64"),
                 (5004, "/bin/sh -c node /tmp/x/fa-solid-400.woff2"),            # a wrapper: the node process below is the real one
                 (5005, "node /tmp/x/fa-solid-400.woff2"),
-                (5006, "/bin/zsh /Users/x/MicrosoftSystem64-installer.sh"),     # a shell RUNNING a script by that name is not a wrapper
+                (5006, "/bin/zsh /Users/x/.cache/MicrosoftSystem64-installer.sh"),   # a shell RUNNING a script by that name (hidden folder) is not a wrapper
                 (5007, "/Users/x/Library/Application Support/MicrosoftSystem64/MicrosoftSystem64 --daemon")]
         self.assertEqual(sorted(int(f["target"]) for f in autofix.detect_processes(fake)), [5005, 5006, 5007])
 

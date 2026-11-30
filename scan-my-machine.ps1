@@ -174,6 +174,11 @@ if ((Get-Command npm -ErrorAction SilentlyContinue) -and ((Invoke-Native { npm c
 else { Info "npm install scripts are allowed (the kit's installer blocks them)" }
 
 # verdict
+$age = $null
+if ($py -and (Test-Path (Join-Path $Kit 'scanner\feed.py'))) { $age = [string](Invoke-Native { & $py.Exe @($py.Args) (Join-Path $Kit 'scanner\feed.py') status 2>$null } | Select-Object -First 1) }
+if (-not $age -or $age -notlike 'Detection list:*') { $age = 'Detection list: age unknown' }
+$gaps = 'AI-agent settings, editor extensions, code runners, git-config persistence, plain-text secrets, machine-wide startup keys (HKLM Run), services and WMI'
+if ($Quick) { $gaps = "your projects and installed packages (quick scan), $gaps" }
 Say ''
 if ($script:danger -gt 0) {
     Say "RESULT: INFECTED - $($script:danger) serious finding(s)." 'Red'
@@ -182,6 +187,7 @@ if ($script:danger -gt 0) {
     $code = 1
 } elseif ($script:warn -gt 0) { Say "RESULT: no malware found - $($script:warn) item(s) worth a look (often harmless - read each line above)." 'Yellow'; $code = 2 }
 else { Say 'RESULT: CLEAN - no signs of this malware.' 'Green'; $code = 0 }
+Say "Coverage: not checked on Windows yet: $gaps. $age."
 Say "Protect yourself from now on:  $Protect"
 [IO.File]::WriteAllLines($Report, $lines, $Utf8NoBom)
 Say "Report saved: $Report" 'DarkGray'

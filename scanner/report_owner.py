@@ -10,6 +10,7 @@ you can send them: what was found and where, why it matters, and what they shoul
   report_owner.py OWNER/NAME                 print the report (Markdown)
   report_owner.py OWNER/NAME --out FILE      save it to a file
   report_owner.py OWNER/NAME --issue         open it as an issue in that repository (asks you first, shows who can see it)
+  report_owner.py OWNER/NAME --issue --force  open another issue although one was already opened
   report_owner.py OWNER/NAME --json          machine-readable: {repo, public, findings, report, link}
 
 The report holds nothing about your computer: no folder names, no user name, no account details.
@@ -19,13 +20,26 @@ import json
 import os
 import re
 import sys
+import threading
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kitlib import safe_output  # noqa: E402
+from kitlib import DEST, log_change, read_json, safe_output, write_json  # noqa: E402
 import github_check as gc  # noqa: E402
 
 WHERE_RE = re.compile(r"^(?P<repo>[^ ]+) \((?P<branch>.+?)(?:, shared with you)?\)$")
 MAX_ROWS = 40
+CELL_MAX = 200
+ISSUES_FILE = os.path.join(DEST, "github-issues.json")      # {repo (lower case): issue address}: one issue per repository
+_issue_lock = threading.Lock()
+
+
+class AlreadyOpened(RuntimeError):
+    """An issue was already opened in this repository; .url is its address."""
+
+    def __init__(self, repo, url):
+        super().__init__(f"an issue was already opened in {repo}: {url} (opening a second one would only repeat it)")
+        self.url = url
 
 
 def group(findings):
@@ -44,8 +58,36 @@ def group(findings):
     return rows
 
 
+def clean_text(text, limit=CELL_MAX):
+    """Text from a scanned repository made harmless: no control, invisible or direction-changing characters (they can
+    reorder or hide what a reader sees), no line breaks, no backslashes (they would escape the table's cell edges),
+    and at most `limit` characters."""
+    out = []
+    for ch in str(text):
+        cat = unicodedata.category(ch)
+        if ch == "\\":
+            out.append("/")
+        elif cat in ("Zl", "Zp") or ch in "\n\r\t":
+            out.append(" ")
+        elif cat[0] == "C":                          # control, format (RTL override, zero-width), unassigned, surrogate
+            continue
+        else:
+            out.append(ch)
+    text = "".join(out).strip()
+    return text[:limit - 1] + "\u2026" if len(text) > limit else text
+
+
 def cell(text):
-    return str(text).replace("|", "\\|").replace("\n", " ")[:200]
+    """One table cell holding text that came from the scanned repository, which anyone may have written. It is shown as
+    inline code: Markdown, HTML, links, @mentions and owner/repo#12 references do not act inside it, and the fence is
+    longer than any run of backticks in the text, so nothing can close it early. Empty text gives "-"."""
+    text = clean_text(text).replace("|", "\\|")
+    if not text:
+        return "-"
+    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def build_report(repo, findings, public=False, tool_link="https://github.com/Abdul-Moiz31/ardvane"):
@@ -62,7 +104,7 @@ def build_report(repo, findings, public=False, tool_link="https://github.com/Abd
               "access can reach. If you or a teammate cloned or opened this repository, treat that computer as exposed.", ""]
     lines += ["## What was found", "", "| Branch | Where | What |", "|---|---|---|"]
     for branch, sev, path, why in rows[:MAX_ROWS]:
-        lines.append(f"| {cell(branch)} | {'`' + cell(path) + '`' if path else '-'} | {'**Serious.** ' if sev == 'DANGER' else ''}{cell(why)} |")
+        lines.append(f"| {cell(branch)} | {cell(path) if path else '-'} | {'**Serious.** ' if sev == 'DANGER' else ''}{cell(why)} |")
     if len(rows) > MAX_ROWS:
         lines.append(f"\n…and {len(rows) - MAX_ROWS} more.")
     lines += ["", "## What to do, in this order", "",
@@ -103,15 +145,30 @@ def make(repo):
             "can_issue": bool(info.get("has_issues", True))}
 
 
-def open_issue(repo, report):
-    """Open the report as an issue in the repository, through gh. Returns the issue's address."""
-    login = gc.gh_login()
-    if not login or login == gc.CI_LOGIN:
-        raise RuntimeError("log in with `gh auth login` first")
-    client = gc.Client(use_gh=True)
-    made = client.send("POST", f"/repos/{gc.parse_repo(repo)}/issues",
-                       {"title": "Malware found in this repository", "body": report})
-    return made.get("html_url", "") if isinstance(made, dict) else ""
+def issue_opened(repo):
+    """The address of the issue Ardvane opened in this repository earlier, or ""."""
+    return str(read_json(ISSUES_FILE, {}).get(gc.parse_repo(repo).lower(), ""))
+
+
+def open_issue(repo, report, force=False, client=None):
+    """Open the report as an issue in the repository, through gh. Returns the issue's address.
+    One issue per repository: a second call (a double click, a repeated command) raises AlreadyOpened with the first
+    issue's address, unless force=True."""
+    name = gc.parse_repo(repo)
+    with _issue_lock:                                # two clicks at once: the second waits, then finds the first's issue
+        if not force and issue_opened(name):
+            raise AlreadyOpened(name, issue_opened(name))
+        login = gc.gh_login() if client is None else "x"
+        if not login or login == gc.CI_LOGIN:
+            raise RuntimeError("log in with `gh auth login` first")
+        client = client or gc.Client(use_gh=True)
+        made = client.send("POST", f"/repos/{name}/issues", {"title": "Malware found in this repository", "body": report})
+        url = made.get("html_url", "") if isinstance(made, dict) else ""
+        done = read_json(ISSUES_FILE, {})
+        done[name.lower()] = url or f"https://github.com/{name}/issues"
+        write_json(ISSUES_FILE, done)
+    log_change("GitHub: opened an issue", name, url)
+    return url
 
 
 def main(argv):
@@ -148,13 +205,17 @@ def main(argv):
     elif "--issue" not in flags:
         print(data["report"])
     if "--issue" in flags:
+        prior = issue_opened(data["repo"])
+        if prior and "--force" not in flags:
+            print(f"An issue was already opened in {data['repo']}: {prior}\nNot opening a second one (add --force to open another).", file=sys.stderr)
+            return 3
         who = "ANYONE (the repository is public)" if data["public"] else "people who can read the repository"
         print(f"This will open an issue in {data['repo']}. Who can read it: {who}.")
         if input("Open it? Type the repository name to confirm: ").strip().lower() != data["repo"].lower():
             print("Not opened.")
             return 0
         try:
-            print("Issue opened:", open_issue(data["repo"], data["report"]))
+            print("Issue opened:", open_issue(data["repo"], data["report"], force="--force" in flags))
         except RuntimeError as e:
             print(f"report_owner: {e}", file=sys.stderr)
             return 3

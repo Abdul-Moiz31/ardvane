@@ -395,7 +395,7 @@ class Tasks(unittest.TestCase):
         view = self.view(data, "f-" + f["key"])
         self.assertEqual((view["title"], view["level"], view["status"]), ("Remove the infected project", "danger", "open"))
         counts = tasks.overview(data, now=self.now)["counts"]
-        self.assertEqual((counts["incident_total"], counts["incident_done"]), (7, 0))
+        self.assertEqual((counts["incident_total"], counts["incident_done"]), (len(tasks.INCIDENT), 0))
 
     def test_fixed_task_reopens_when_a_later_check_still_finds_it(self):
         f = tasks.finding("danger", "found: ~/.n2", seen=self.now)
@@ -467,7 +467,7 @@ class Tasks(unittest.TestCase):
         tasks.start_incident()
         tasks.start_incident()
         data = tasks._load()
-        self.assertEqual(tasks.overview(data)["counts"]["incident_total"], 7)
+        self.assertEqual(tasks.overview(data)["counts"]["incident_total"], len(tasks.INCIDENT))
         self.assertTrue(all(not data["tasks"][t["id"]]["done_at"] for t in tasks.INCIDENT))
 
     def test_steps_are_validated(self):
@@ -738,6 +738,164 @@ class Server(unittest.TestCase):
         self.assertEqual(d["app"], config.APP_NAME)
         self.assertIn("routine", d["protection"])
         self.assertEqual(d["settings"]["default_folders"], config.DEFAULT_FOLDERS)
+
+class ZeroThirteen(unittest.TestCase):
+    """0.13: the recovery checklist can be opened by hand, `ardvane doctor`, and tags through the API."""
+
+    def setUp(self):
+        from backend import server
+        self.server = server
+        self.tasks = server.tasks
+        self.real_tasks = self.tasks.TASKS
+        self.tasks.TASKS = os.path.join(tempfile.mkdtemp(dir=SANDBOX), "tasks.json")
+        self.addCleanup(setattr, self.tasks, "TASKS", self.real_tasks)
+
+    def test_the_recovery_checklist_can_be_opened_without_a_scan_finding(self):
+        before = [t for t in self.server.task_list()["tasks"] if t["group"] == "incident"]
+        self.assertEqual(before, [], "nothing found: no checklist")
+        after = [t for t in self.server.post_incident({})["tasks"] if t["group"] == "incident"]
+        self.assertEqual(len(after), len(self.tasks.INCIDENT))
+        self.assertTrue(after and all(t["status"] == "open" for t in after))
+        self.assertEqual(after[0]["id"], "incident-0-isolate", "isolate first, then stop")
+        self.assertEqual(after[1]["id"], "incident-1-stop")
+        again = [t for t in self.server.post_incident({})["tasks"] if t["group"] == "incident"]
+        self.assertEqual([t["id"] for t in again], [t["id"] for t in after], "pressing it twice doesn't duplicate or reset")
+
+    def test_progress_on_an_open_checklist_survives_pressing_the_button_again(self):
+        self.server.post_incident({})
+        self.tasks.set_step("incident-1-stop", 0, True)
+        view = next(t for t in self.server.post_incident({})["tasks"] if t["id"] == "incident-1-stop")
+        self.assertTrue(view["steps"][0]["done"])
+
+    def test_the_route_exists_and_needs_the_same_guards_as_every_other(self):
+        self.assertIn("/api/incident", self.server.POST_ROUTES)
+
+    def test_doctor_reports_without_names_or_secrets(self):
+        import io, contextlib
+        from backend import doctor
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(doctor.main([]), 0)
+        text = out.getvalue()
+        for section in ("Ardvane", "Protection", "Tools", "Sandbox"):
+            self.assertIn(section, text)
+        self.assertIn("safe to paste into a bug report", text)
+        self.assertNotIn(os.path.expanduser("~"), text, "no home path, so no user name")
+        rows = doctor.gather()
+        self.assertTrue(all(len(r) == 4 and r[3] in ("ok", "warn", "info") for r in rows))
+
+    def test_tags_are_passed_on_only_for_protect(self):
+        s = self.server
+        gp = kit.module("github_protect")
+        seen = []
+        real = (gp.run, s._gh_login, gp.exposed, gp.protected)
+        gp.run = lambda action, repos, dry_run=False, tags=False: seen.append((action, tags)) or []
+        s._gh_login = lambda: "me"
+        gp.exposed = lambda: [{"repo": "me/app"}]
+        gp.protected = lambda: {"me/app": {"id": 1}}
+        try:
+            s.post_github_branches({"action": "protect", "repos": ["me/app"], "tags": True})
+            s.post_github_branches({"action": "protect", "repos": ["me/app"]})
+            s.post_github_branches({"action": "undo", "repos": ["me/app"], "tags": True})
+        finally:
+            gp.run, s._gh_login, gp.exposed, gp.protected = real
+        self.assertEqual(seen, [("protect", True), ("protect", False), ("undo", False)])
+
+
+class Honesty(unittest.TestCase):
+    """What Ardvane says about itself must match what it does: privacy, the change log, doctor, the git advice."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+    def read(self, *parts):
+        with open(os.path.join(self.ROOT, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_the_old_absolute_privacy_claims_are_gone(self):
+        for rel in (("app", "ui", "index.html"), ("app", "ui", "js", "pages", "overview.js"), ("docs", "dashboard.md"), ("README.md",)):
+            text = self.read(*rel).lower()
+            for phrase in ("nothing leaves this computer", "talks to nothing else"):
+                self.assertNotIn(phrase, text, f"{rel[-1]} still says: {phrase}")
+
+    def test_every_host_the_code_contacts_is_named_in_the_privacy_card(self):
+        import re
+        card = self.read("app", "ui", "js", "pages", "settings.js").lower()
+        card = card[card.index("function privacy()"):card.index("function about()")]
+        exempt = {"127.0.0.1", "localhost", "registry.yarnpkg.com"}        # ours, and a name only compared against (never contacted)
+        seen = {}
+        for folder in ("scanner", os.path.join("app", "backend")):
+            for name in sorted(os.listdir(os.path.join(self.ROOT, folder))):
+                if not name.endswith(".py"):
+                    continue
+                text = self.read(folder, name)
+                if "urlopen" not in text and "urllib.request" not in text:
+                    continue
+                for host in re.findall(r"https?://([A-Za-z0-9.-]+)", text):
+                    if "." in host and host.lower() not in exempt:
+                        seen.setdefault(".".join(host.lower().split(".")[-2:]), name)
+        self.assertTrue(seen, "found no hosts: the check itself is broken")
+        for domain, where in seen.items():
+            self.assertIn(domain, card, f"{where} contacts {domain}, but Settings > Privacy does not mention it")
+
+    def test_doctor_shows_no_path_outside_the_home_folder(self):
+        from backend import doctor
+        home = os.path.expanduser("~")
+        self.assertEqual(doctor.anonymous(os.path.join(home, ".config", "git", "hooks")), os.path.join("~", ".config", "git", "hooks"))
+        self.assertEqual(doctor.anonymous(home), "~")
+        for other in (os.path.join(os.sep, "Users", "somebody", "hooks"), os.path.join(os.path.dirname(home), "somebody-else", "hooks")):
+            shown = doctor.anonymous(other)
+            self.assertNotIn("somebody", shown)
+            self.assertEqual(shown, "a folder outside your home folder")
+
+    def test_an_old_git_gets_its_own_todo_task(self):
+        from backend import tasks_catalog
+        hc = kit.module("hostcheck")
+        for vendor in (False, True):
+            rule = tasks_catalog.rule_for("warn", hc.git_advice((2, 54, 0), vendor))
+            self.assertEqual(rule["title"], "Update git")
+            self.assertTrue(any("git-scm.com" in step[1] for step in rule["steps"]))
+
+    def test_the_git_advice_does_not_call_dropping_submodules_a_fix(self):
+        advice = kit.module("hostcheck").git_advice((2, 54, 0), False)
+        self.assertIn("plain clone", advice)
+        self.assertNotIn("don't clone with --recurse-submodules", advice)
+
+    def test_dashboard_changes_are_in_the_change_log(self):
+        from backend import server
+        kitlib = kit.module("kitlib")
+        if os.path.exists(kitlib.CHANGES):
+            os.remove(kitlib.CHANGES)
+        real = (server.actions.installer, server.actions.set_routine, server.launcher.install, server.launcher.remove)
+        server.actions.installer = lambda action: (0, "")
+        server.actions.set_routine = lambda on, at="09:00": (0, "")
+        server.launcher.install = lambda: (0, "")
+        server.launcher.remove = lambda: (0, "")
+        self.addCleanup(lambda: (setattr(server.actions, "installer", real[0]), setattr(server.actions, "set_routine", real[1]),
+                                 setattr(server.launcher, "install", real[2]), setattr(server.launcher, "remove", real[3])))
+        server.post_protect({"action": "install"})
+        server.post_protect({"action": "uninstall"})
+        server.post_routine({"on": True, "time": "08:30"})
+        server.post_launcher({"action": "install"})
+        mode = next(m for m in settings.AUTOFIX_MODES if m != settings.load()["autofix"])
+        server.post_settings({"autofix": mode})
+        server.post_settings({"folders": {"add": SANDBOX}})                 # not one of the logged switches
+        actions = [c["action"] for c in kitlib.read_changes()]
+        for want in ("Protection: turned on", "Protection: turned off", "Daily check: turned on at 08:30", "App icon: added", "Settings changed"):
+            self.assertIn(want, actions)
+        self.assertEqual(actions.count("Settings changed"), 1, "only a real change to a logged switch is recorded")
+        detail = next(c["detail"] for c in kitlib.read_changes() if c["action"] == "Settings changed")
+        self.assertIn("autofix", detail)
+
+    def test_a_failed_change_is_not_logged_as_done(self):
+        from backend import server
+        kitlib = kit.module("kitlib")
+        if os.path.exists(kitlib.CHANGES):
+            os.remove(kitlib.CHANGES)
+        real = server.actions.installer
+        server.actions.installer = lambda action: (1, "failed")
+        self.addCleanup(setattr, server.actions, "installer", real)
+        server.post_protect({"action": "install"})
+        self.assertEqual(kitlib.read_changes(), [])
 
 
 if __name__ == "__main__":

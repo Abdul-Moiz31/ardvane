@@ -1,23 +1,34 @@
 # If DANGER is found — step by step
 
-Don't panic, and don't skip steps. The order matters: if you clean before cutting off access, the attacker puts
-the malware straight back.
+Don't panic, and don't skip steps. The order matters: **1) disconnect, 2) check for watchers and wipers, 3) cut off access,
+4) verify, 5) clean the repositories, 6) rotate the rest.** If you clean before cutting off access, the attacker puts the
+malware straight back; if you cut off access before disconnecting, a token watcher can fire.
 
-> **One exception to the order below.** If the scan found **`gh-token-monitor`** or **`kitty-monitor`** (a LaunchAgent,
-> a systemd service or a script in `~/.local/bin`), **remove it before you revoke any token**. These wipers, left by the
-> Shai-Hulud worms, erase your home folder as soon as the GitHub token they stole stops working. Quarantine them with
-> Ardvane's **Fix** button (it stops them first, then moves them; nothing is deleted), run a new scan to confirm they're
-> gone, back up your files, and only then continue with step 2.
+> **Why the order matters.** Several 2026 worms install a background "token watcher" that checks the GitHub token they
+> stole about once a minute. When GitHub starts refusing the token (which is what revoking it does), some of these
+> worms run a destructive step, reported as wiping the home folder (SANS Internet Storm Center, 2026-08-05; SafeDep,
+> 2026-06; Akamai, 2026-05; Elastic Security Labs, 2026-08). Taking the computer off the network first stops the watcher
+> from ever seeing a refusal. A different worm, Shai-Hulud 2.0 (2025), instead wiped files when it could **not** find
+> credentials. Not every worm does this; but you can't tell which one you have, so the safe order is always the same.
+> Also revoke the whole OAuth app authorization, not just tokens: one maintainer found the stolen authorization still
+> worked after a rebuild because only individual tokens had been rotated.
 
-## 0. In the first 5 minutes
+> **If the scan found a token watcher.** A finding that says "possible token watcher", or `gh-token-monitor` /
+> `kitty-monitor` (a LaunchAgent, a systemd service, a cron job or a script in `~/.local/bin`), means: **keep the network
+> off and don't revoke anything yet.** Quarantine it with Ardvane's **Fix** button (it stops it first, then moves it; nothing
+> is deleted), back up your files, run a new scan to confirm it's gone, and only then continue with step 2. Ardvane never
+> removes or stops anything on its own.
+
+## 0. In the first 5 minutes: disconnect first
 
 - [ ] **Don't open** the affected project in VS Code / Cursor / any editor. **Don't run** `npm install`, `npm run …`, or any script in it.
-- [ ] If a daily check found an **implant or a connection to an attacker server**, disconnect the computer from the internet (Wi-Fi off) while you work through step 2 **from your phone or another computer**.
+- [ ] **Disconnect the computer from the network now** (Wi-Fi off, unplug the cable), whatever the scan found. Do the GitHub steps below **from your phone or another computer**.
+- [ ] **Don't revoke tokens, sign out of GitHub, change passwords or run `gh auth logout` on this computer yet.**
 - [ ] Take a screenshot / copy of the scanner output. You'll want it for your team and for GitHub Support.
 
-## 1. Find out how far it went
+## 1. Check for token watchers, then find out how far it went
 
-Run these (all read-only):
+Run these (all read-only; they work offline). Look for findings that say **"possible token watcher"**, `gh-token-monitor` or `kitty-monitor`:
 
 ```bash
 checkrepo <the affected folder>                 # what exactly is infected
@@ -31,17 +42,24 @@ Then on GitHub (web, ideally from another device):
 - [ ] **Settings → Security log** — look for `git.push`, `oauth_access.create`, `personal_access_token.create`, logins from IP addresses that aren't yours.
 - [ ] Repos of **organizations / other people** you can push to — the worm pushes there too.
 
-## 2. Cut off access (do this before cleaning anything)
+## 2. Cut off access (after step 1, before cleaning anything)
 
-From another device if possible:
+Only when no token watcher is left. From another device if possible:
 
 - [ ] GitHub → **Settings → Sessions**: sign out every session.
 - [ ] **Change your GitHub password**; turn on two-factor with a **passkey or authenticator app** (not SMS).
 - [ ] **Settings → Developer settings → Personal access tokens**: delete all (classic and fine-grained).
-- [ ] **Settings → Applications → Authorized OAuth Apps**: revoke all you don't recognise — and the GitHub CLI.
+- [ ] **Settings → Applications → Authorized OAuth Apps**: revoke the **whole authorization** of every app you don't recognise — and of the **GitHub CLI**. Deleting a token is not enough: the authorization lives on GitHub and survives a reinstall. Check **Authorized GitHub Apps** too.
 - [ ] **Settings → SSH and GPG keys**: delete all keys. You'll add new ones later.
 - [ ] Repeat for **every** GitHub account you used on that machine (e.g. a separate work account).
 - [ ] On the machine: `gh auth logout`, and remove saved GitHub logins from your keychain / credential manager.
+
+### Verify that it's really gone
+
+- [ ] Open github.com in a **private window** and sign in fresh; nothing should still be signed in.
+- [ ] `gh auth status` says you are **not logged in**.
+- [ ] **Settings → Applications**: no GitHub CLI or other app you don't recognise, under both Authorized OAuth Apps and Authorized GitHub Apps.
+- [ ] **Security log**: no new tokens, keys or logins after the time you cut access.
 
 ## 3. Warn the people you code with
 

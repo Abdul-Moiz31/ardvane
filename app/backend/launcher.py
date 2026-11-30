@@ -85,8 +85,17 @@ def _daily_helper(bundle):
     helper = os.path.join(bundle, "Contents", "Helpers", DAILY_HELPER)
     shutil.rmtree(helper, ignore_errors=True)
     os.makedirs(os.path.dirname(helper), exist_ok=True)
-    script = ('do shell script "/bin/bash " & quoted form of (POSIX path of (path to home folder) & ".checkrepo/daily-check.sh")'
-              ' & " >/dev/null 2>&1; exit 0"')
+    # Output is appended to ~/.checkrepo/launchd.log (private to this user; emptied first when over 1 MB), so a failed run
+    # leaves a trace. The paths are quoted for the shell with AppleScript's "quoted form of". The applet always exits 0:
+    # a finding is reported by the check itself, and a non-zero exit would only pop up an error dialog.
+    script = "\n".join([
+        'set d to (POSIX path of (path to home folder)) & ".checkrepo"',
+        'set lg to quoted form of (d & "/launchd.log")',
+        'set sc to quoted form of (d & "/daily-check.sh")',
+        'do shell script "umask 077; mkdir -p " & quoted form of d & "; "'
+        ' & "if [ -f " & lg & " ] && [ \\"$(wc -c < " & lg & ")\\" -gt 1048576 ]; then : > " & lg & "; fi; "'
+        ' & "/bin/bash " & sc & " >> " & lg & " 2>&1; chmod 600 " & lg & " 2>/dev/null; exit 0"',
+    ])
     if run(["osacompile", "-o", helper, "-e", script], timeout=60)[0] != 0:
         return False
     info_path = os.path.join(helper, "Contents", "Info.plist")

@@ -7,7 +7,9 @@ import importlib.util
 import json
 import os
 import sys
+import re
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
@@ -77,3 +79,37 @@ def safe_output():
             stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
+
+
+CHANGES = os.path.join(DEST, "changes.jsonl")
+
+
+def log_change(action, target="", detail=""):
+    """Record one change Ardvane made, one JSON line in ~/.checkrepo/changes.jsonl (`ardvane log` shows it). Only names and
+    short descriptions: never a token, a password or file contents. Logging must never break what it records."""
+    clean = lambda t, n: re.sub(r"(?i)(token|password|secret)=\S+", r"\1=…", re.sub(r"//[^@/\s]*@", "//", str(t)))[:n]
+    try:
+        os.makedirs(DEST, exist_ok=True)
+        line = json.dumps({"time": time.time(), "action": clean(action, 80), "target": clean(target, 200), "detail": clean(detail, 300)})
+        fd = os.open(CHANGES, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def read_changes(limit=0):
+    """The recorded changes, oldest first (the last `limit` when given). Damaged lines are skipped."""
+    rows = []
+    try:
+        with open(CHANGES, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get("time"), (int, float)) and row.get("action"):
+                    rows.append(row)
+    except OSError:
+        pass
+    return rows[-limit:] if limit else rows

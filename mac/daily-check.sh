@@ -18,7 +18,10 @@ DEST="$HOME/.checkrepo"; mkdir -p "$DEST/reports"
 REPORT="$DEST/reports/$(date +%Y-%m-%d).txt"
 # Python: the one the installer recorded (launchd's PATH is minimal), the app's (ARDVANE_PYTHON), then the PATH
 PY=""; for c in "$(cat "$DEST/python" 2>/dev/null)" "${ARDVANE_PYTHON:-}" python3 python; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null && { PY="$c"; break; }; done
-danger=0; warn=0
+danger=0; warn=0; HOSTOK=1; FEEDOK=null
+# keep launchd's log from growing for ever (the app's helper and the scheduled job both append to it)
+LOG="$DEST/launchd.log"
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$LOG" 2>/dev/null
 out() { echo "$*" >> "$REPORT"; }
 bad() { danger=$((danger+1)); out "  🛑 $*"; }
 chk() { warn=$((warn+1)); out "  ⚠️  $*"; }
@@ -41,7 +44,15 @@ for p in "$HOME/Library/Application Support/VSCodeUpdater" "$HOME/.node_modules"
 done
 # machine checks shared with the full scan: the malware list, worm persistence (wiper daemons, rogue runners, shell
 # sabotage, git templates), AI-agent configs in your home folder and editor extensions
-HOST=""; [ -n "$PY" ] && [ -f "$DEST/hostcheck.py" ] && HOST="$("$PY" "$DEST/hostcheck.py" 2>/dev/null)"
+# A run that fails must never look like a clean result: it becomes one clear warning.
+HOST=""; HOSTWHY=""
+if [ -z "$PY" ]; then HOSTWHY="Python 3.8 or newer was not found"
+elif [ ! -f "$DEST/hostcheck.py" ]; then HOSTWHY="hostcheck.py is not installed (run mac/install.sh)"
+else
+  herr="$(mktemp 2>/dev/null || echo /dev/null)"
+  HOST="$("$PY" "$DEST/hostcheck.py" 2>"$herr")" || { HOSTWHY="hostcheck.py crashed: $(tail -n 1 "$herr" 2>/dev/null | cut -c1-120)"; HOST=""; }
+  [ "$herr" = /dev/null ] || rm -f "$herr"
+fi
 host() {  # host GROUP...: report hostcheck's findings for these groups (or every group but those, with "!")
   local lvl text path group
   while IFS=$'\t' read -r lvl text path group; do
@@ -50,7 +61,8 @@ host() {  # host GROUP...: report hostcheck's findings for these groups (or ever
   done <<< "$HOST"
 }
 host ! protections
-[ $danger -eq 0 ] && out "  ✅ none"
+if [ -n "$HOSTWHY" ]; then HOSTOK=0; chk "Machine checks could not run: $HOSTWHY. Startup items, AI-agent settings, editor extensions and the malware list were not checked."
+elif [ $danger -eq 0 ]; then out "  ✅ none"; fi
 
 # ---------------------------------------------------------------- 2. processes
 out "2. Suspicious processes"
@@ -123,7 +135,8 @@ if [ -n "$hit" ]; then bad "connection to a known attacker server: $hit"; else o
 out "5. Projects (checkrepo)"
 # new detections first: the signed feed (feed.py) - on unless turned off in the dashboard's Settings
 if [ -n "$PY" ] && [ -f "$DEST/feed.py" ] && [ "$(setting feed_updates true)" = "true" ]; then
-  out "  $("$PY" "$DEST/feed.py" update 2>&1 | head -1)"
+  feedout="$("$PY" "$DEST/feed.py" update 2>&1)" && FEEDOK=true || FEEDOK=false
+  out "  $(printf '%s\n' "$feedout" | head -1)"
 fi
 if [ -n "$PY" ] && [ -f "$DEST/checkrepo.py" ]; then
   roots=(); cand=()
@@ -270,7 +283,19 @@ out ""
 if [ $danger -gt 0 ]; then verdict="ACTION NEEDED — $danger serious finding(s). Don't open affected projects; see docs/after-a-scan/if-danger-found.md"
 elif [ $warn -gt 0 ]; then verdict="Clean, $warn item(s) worth a look"
 else verdict="ALL CLEAN — no signs of malware, protections intact"; fi
+# what this check could NOT look at on this system, and how old the detection list is (never silent about gaps)
+if [ "$(uname)" = "Darwin" ]; then gaps="programs listening for connections, and anything inside folders macOS blocked this check from reading"
+else gaps="no daily scheduler here, editors other than VS Code and Cursor, and systemd system services"; fi
+age="$([ -n "$PY" ] && [ -f "$DEST/feed.py" ] && "$PY" "$DEST/feed.py" status 2>/dev/null | head -n 1)"
+case "$age" in "Detection list:"*) ;; *) age="Detection list: age unknown" ;; esac
+out ""
+out "Coverage: not checked here: $gaps. $age."
 { echo "VERDICT: $verdict"; echo; cat "$REPORT"; } > "$REPORT.tmp" && mv "$REPORT.tmp" "$REPORT"
 cat "$REPORT"
+# a small status file for the dashboard: when the last check ran and whether its parts worked (written atomically, private)
+if [ $danger -gt 0 ]; then sv=danger; elif [ $warn -gt 0 ]; then sv=warn; else sv=clean; fi
+hk=true; [ $HOSTOK -eq 1 ] || hk=false
+( umask 077; printf '{"time": %s, "verdict": "%s", "hostcheck_ok": %s, "feed_ok": %s}\n' "$(date +%s)" "$sv" "$hk" "$FEEDOK" > "$DEST/daily-status.json.tmp" \
+  && mv -f "$DEST/daily-status.json.tmp" "$DEST/daily-status.json" ) 2>/dev/null
 [ -z "${CHECKREPO_NO_NOTIFY:-}" ] && osascript -e "display notification \"$verdict\" with title \"Daily security check\" subtitle \"Report: ~/.checkrepo/reports\"" 2>/dev/null
 [ $danger -gt 0 ] && exit 1 || exit 0

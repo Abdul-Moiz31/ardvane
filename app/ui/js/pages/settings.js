@@ -217,10 +217,14 @@ function detections() {
 
 function privacy() {
   return card('Privacy', 'lock', h('div', { class: 'card-pad' }, h('ul', { class: 'help' },
-    h('li', { text: 'Runs only on this computer. The dashboard is served from 127.0.0.1 and refuses requests from other websites.' }),
-    h('li', { text: 'No account, no telemetry, no tracking. Reports stay in ~/.checkrepo/reports.' }),
-    h('li', { text: 'Internet connections: GitHub, to download the signed detection list, for the GitHub check and to look for a new Ardvane version (PyPI instead for pipx installs); and OSV.dev, to look up public package names when you install packages. Each can be turned off under Detections, GitHub and Updates.' }),
-    h('li', { text: 'Scans only read files. Nothing is changed unless you press a button that says so.' }))));
+    h('li', { text: 'The dashboard runs on this computer. It is served from 127.0.0.1, loads nothing from the internet and refuses requests from other websites.' }),
+    h('li', { text: 'No account, no telemetry, no tracking. Nothing about this computer is uploaded. Reports stay in ~/.checkrepo/reports.' }),
+    h('li', { text: 'Ardvane does contact these services, and only for the job named. The names of repositories or packages you ask about are sent to the service that answers. Your files are never uploaded; the one exception is a cleaned repository history that you press the button to push to your own GitHub repository.' }),
+    h('li', { text: 'GitHub (github.com, api.github.com, codeload.github.com): the signed detection list; the GitHub check and your repositories\' branches (they are downloaded to a temporary folder and deleted); blocking force pushes, opening an issue, and cleaning or pushing a repository\'s history, but only when you press those buttons. Your token stays in the GitHub CLI.' }),
+    h('li', { text: 'GitHub, PyPI and Homebrew\'s formula file (raw.githubusercontent.com): whether a new Ardvane version exists, and its release notes. Turn off under Updates; "Check now" always asks.' }),
+    h('li', { text: 'OSV.dev, npm (registry.npmjs.org, api.npmjs.org) and PyPI (pypi.org): when you install packages, the public package names and versions an install would add, to look them up and to check how new they are. Packages from a private registry are not sent. Turn off under Detections.' }),
+    h('li', { text: 'Docker Hub (or your own image): the first time you open a coding test in the sandbox, to download its container image.' }),
+    h('li', { text: 'Scans only read files. Nothing is changed unless you press a button that says so, and every change is listed by `ardvane log`.' }))));
 }
 
 function about() {

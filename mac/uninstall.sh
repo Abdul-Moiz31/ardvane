@@ -6,6 +6,7 @@
 DEST="$HOME/.checkrepo"
 BEGIN="# >>> polinrider-survival-kit >>>"; END="# <<< polinrider-survival-kit <<<"
 PY="$(command -v python3 || command -v python)"
+FAILED=0     # set when something could not be cleaned: the script then ends with an error instead of a cheerful "done"
 LABEL="com.polinrider-survival-kit.daily-check"; PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 # 1. daily routine
@@ -26,6 +27,7 @@ fi
 # 3. shell files
 for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
   [ -f "$rc" ] || continue
+  if [ -z "$PY" ]; then echo "✘ could not clean ${rc/#$HOME/~}: Python was not found. Delete the block between '$BEGIN' and '$END' by hand."; FAILED=1; continue; fi
   "$PY" - "$rc" "$BEGIN" "$END" <<'PYEOF'
 import sys, re
 rc, begin, end = sys.argv[1:4]
@@ -35,11 +37,12 @@ if n != s:
     open(rc, "w").write(n)
     print("✔ cleaned", rc)
 PYEOF
+  [ $? -eq 0 ] || { echo "✘ could not clean ${rc/#$HOME/~} (is it read-only?). Delete the block between '$BEGIN' and '$END' by hand."; FAILED=1; }
 done
 
 # 4. files (reports and quarantined downloads are kept so you can review them)
 if [ -d "$DEST" ]; then
-  rm -rf "$DEST/bin" "$DEST/hooks" "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/github-seen.json" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/indicators.signed" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/osv-cache.json" "$DEST/python" "$DEST/malware-paths.txt" "$DEST/popular-npm.txt" "$DEST/popular-pypi.txt" "$DEST/daily-check.sh" "$DEST/fingerprints.txt" \
+  rm -rf "$DEST/bin" "$DEST/hooks" "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/github-seen.json" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/indicators.signed" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/github_protect.py" "$DEST/github-rulesets.json" "$DEST/osv-cache.json" "$DEST/python" "$DEST/malware-paths.txt" "$DEST/popular-npm.txt" "$DEST/popular-pypi.txt" "$DEST/daily-check.sh" "$DEST/fingerprints.txt" "$DEST/daily-status.json" "$DEST/daily-status.json.tmp" "$DEST/launchd.log" "$DEST/__pycache__" \
          "$DEST/hooks-enabled" "$DEST/previous-hooksPath"
   rmdir "$DEST" 2>/dev/null
   if [ -d "$DEST" ]; then
@@ -55,4 +58,9 @@ echo "Kept on purpose (good defaults). To revert them too:"
 echo "  npm config delete ignore-scripts"
 echo "  remove \"task.allowAutomaticTasks\" / \"security.workspace.trust.*\" from your editor settings.json"
 echo "  (the original files are saved next to them as settings.json.bak-checkrepo)"
+if [ $FAILED -ne 0 ]; then
+  echo
+  echo "✘ Ardvane was NOT fully removed: see the lines marked ✘ above."
+  exit 1
+fi
 echo "Open a new terminal window for the change to take effect."

@@ -8,6 +8,7 @@
 
 RED=$'\033[1;31m'; RST=$'\033[0m'
 CHECKREPO="${CHECKREPO:-$HOME/.checkrepo/checkrepo.py}"
+SCAN_SECONDS="${ARDVANE_SCAN_SECONDS:-120}"   # a file built to stall scanners can't hang the clone: the scan is stopped (exit 4)
 PY=""
 for c in python3 python py; do   # test each: on Windows "python3" may be a Microsoft Store stub that doesn't run
   if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then PY="$c"; break; fi
@@ -28,6 +29,18 @@ while [ $i -lt ${#args[@]} ]; do
   esac
   i=$((i+1))
 done
+# On a git from before the November 2026 security release a clone can run a repository's code during the clone itself, before
+# any scan could happen (CVE-2026-111760). Submodules are the known route and a plain clone is affected too; only the recursive
+# clone is refused here (ARDVANE_ALLOW_OLD_GIT=1 overrides), and the scan and the daily check tell you to update git.
+HOSTCHECK="$(dirname "$CHECKREPO")/hostcheck.py"
+if [ $recurse -eq 1 ] && [ -n "$PY" ] && [ -f "$HOSTCHECK" ]; then
+  why="$("$PY" "$HOSTCHECK" --git-recursive-ok 2>&1)"; grc=$?
+  if [ $grc -eq 1 ]; then
+    echo "${RED}Ardvane: not cloning with submodules: $why${RST}" >&2
+    exit 1
+  fi
+  [ $grc -eq 2 ] && echo "Ardvane: note: $why" >&2
+fi
 url="${pos[0]:-}"
 if [ ${#pos[@]} -ge 2 ]; then dest="${pos[1]}"; else dest="$(basename "${url%/}")"; dest="${dest%.git}"; dest="${dest##*:}"; fi
 if [ $passthrough -eq 1 ] || [ -z "$PY" ] || [ ! -f "$CHECKREPO" ] || [ -z "$url" ] || [ -z "$dest" ] || [ -e "$dest" ]; then
@@ -47,7 +60,7 @@ blocked() {
   exit 1
 }
 unscanned() {   # exit code 4: the scanner itself failed - never treat that as clean, and never as malware
-  echo "Ardvane: the malware scan could not finish, so this clone was NOT checked. Run: checkrepo \"$dest\"" >&2
+  echo "Ardvane: the malware scan could not finish (it failed or took over $SCAN_SECONDS seconds), so this clone was NOT checked. Run: checkrepo \"$dest\"" >&2
 }
 
 # --- 1. clone without checking out any files ---
@@ -59,7 +72,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/safeclone.XXXXXX")"; tmp="$(cd "$tmp" && pwd)"
 # (not `git archive`: a repo could hide files from it via .gitattributes export-ignore)
 git -C "$dest" -c core.fsmonitor=false --work-tree="$tmp" checkout -q -f HEAD -- . 2>/dev/null
 # --all-files: every file here is tracked, so committed node_modules/venv folders are scanned too
-"$PY" "$CHECKREPO" --quiet --all-files "$tmp" | sed "s#$tmp#$dest (not unpacked)#"
+"$PY" "$CHECKREPO" --quiet --all-files --max-seconds="$SCAN_SECONDS" "$tmp" | sed "s#$tmp#$dest (not unpacked)#"
 rc=${PIPESTATUS[0]}
 rm -rf "$tmp"
 [ "$rc" -eq 1 ] && blocked "No project files were written."
@@ -69,7 +82,7 @@ rm -rf "$tmp"
 git -C "$dest" reset -q --hard HEAD
 if [ $recurse -eq 1 ]; then
   git -C "$dest" submodule update --init --recursive
-  "$PY" "$CHECKREPO" --quiet --all-files "$dest"; src=$?
+  "$PY" "$CHECKREPO" --quiet --all-files --max-seconds="$SCAN_SECONDS" "$dest"; src=$?
   [ "$src" -eq 1 ] && blocked "A submodule contains malware."
   [ "$src" -eq 4 ] && unscanned
   [ "$src" -eq 2 ] && rc=2

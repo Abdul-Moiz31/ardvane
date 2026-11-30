@@ -1,8 +1,7 @@
 # Ardvane in GitHub Actions
 
 Ardvane on your computer protects what *you* clone, open, install and push. Your teammates' machines and the branches
-nobody opens locally (dependabot branches, old feature branches) need a check that runs on GitHub itself. In the
-October 2026 incident, 19 of 24 infected branches in one organization were branches nobody had open.
+nobody opens locally (dependabot branches, old feature branches) need a check that runs on GitHub itself.
 
 The Ardvane Action runs the same read-only scanner on GitHub's servers. Nothing from your repository is ever run.
 
@@ -19,9 +18,12 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Abdul-Moiz31/ardvane@v0.12.0
+      - uses: actions/checkout@<full commit hash of the actions/checkout release you trust>   # vX.Y.Z
+      - uses: Abdul-Moiz31/ardvane@<full commit hash of the Ardvane release>                   # vX.Y.Z
 ```
+
+Replace each `<full commit hash …>` with the 40-character commit hash of the release you reviewed, and keep the
+version in a comment so you know what it is. See [Trust](#trust) for why a hash is safer than a tag.
 
 Malware fails the check and appears on the exact file in the pull request, with a summary of what to do. Make the
 check **required** (Settings → Rules → your branch ruleset → Require status checks) and infected code can't be merged.
@@ -40,7 +42,7 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: Abdul-Moiz31/ardvane@v0.12.0
+      - uses: Abdul-Moiz31/ardvane@<full commit hash of the Ardvane release>   # vX.Y.Z
         with:
           mode: all-branches
 ```
@@ -54,7 +56,7 @@ workflow runs in, so give it a [fine-grained token](https://github.com/settings/
 **read-only** access to the repositories' **contents**, saved as a secret:
 
 ```yaml
-      - uses: Abdul-Moiz31/ardvane@v0.12.0
+      - uses: Abdul-Moiz31/ardvane@<full commit hash of the Ardvane release>   # vX.Y.Z
         with:
           mode: all-branches
           token: ${{ secrets.ARDVANE_READ_TOKEN }}
@@ -78,8 +80,15 @@ Outputs: `danger` and `warnings` (numbers of findings), for later steps.
 
 ## Trust
 
-- **Pin it.** Use a release tag (`@v0.3.0`) or, stricter, the release's commit hash. Releases are signed and only made
-  by Ardvane's release workflow on `main`.
+- **Pin it to a full commit hash.** A tag such as `@v0.13.0` is easier to read, but a tag can be moved to different
+  code later, so it is only as trustworthy as whoever controls the repository. A 40-character commit hash cannot be
+  moved: it always means exactly the code you looked at. Use the hash, with the version in a comment, and apply the
+  same rule to every other action in your workflow (`actions/checkout` too). If you do use a tag, for example
+  `Abdul-Moiz31/ardvane@v0.13.0`, you are trusting that it stays where it is.
+- **What is signed.** Each release's source archive is built by Ardvane's release workflow and carries a build
+  provenance attestation (GitHub's Sigstore signature) that you can check with `gh attestation verify`. The
+  attestation covers that archive. It does not make a tag immutable, and the Action itself runs from the commit you
+  point it at, so pinning that commit is the guarantee that matters.
 - **Read-only.** The scanner only reads files and runs git with its hooks and `core.fsmonitor` turned off. File names
   from the scanned repository are escaped before they reach the job log, so a crafted name can't inject workflow
   commands.

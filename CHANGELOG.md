@@ -3,6 +3,111 @@
 Each version's section becomes its GitHub release notes automatically. To release, raise `VERSION` in
 `app/backend/config.py`, add a section here, and merge the pull request.
 
+## 0.14.0
+
+**Every claim made true: a scan says what it could not check, a hostile file can't hang it, pushes are checked commit by commit, and nothing that can go wrong goes wrong quietly.**
+
+This release also contains everything in 0.13.0 below, which was never released on its own.
+
+- **A scan tells you what it did not check.** Unreadable files, pipes, binary "text", files over 5 MB and history versions
+  that could not be stored are now one warning each, with a count, and the output ends with a "Not scanned:" line. Every
+  scan and daily check also ends with a "Coverage:" line: what this system does not check, and how old the detection
+  list is. If the machine checks could not run at all, that is now a warning instead of an empty, clean-looking section.
+- **A hostile file can no longer hang Ardvane.** Two patterns that took 25 s and 12 s on crafted files are fixed, and the
+  git hooks, safe clone, history scan and GitHub Action stop a scan that runs too long (120 s; 300 s in the Action) and
+  say it did not finish. Settings files with a BOM or in UTF-16/32 are now read, and a damaged settings file is a
+  warning, not a silent skip.
+- **Pre-push checks every commit in the push**, not only the last one, so malware added and removed in the same push is
+  caught. If it cannot check (no Python, scanner missing, scan not finished) it blocks and tells you how to continue:
+  `ARDVANE_HOOK_FAILOPEN=1 git push ...` or `--no-verify`.
+- **Recovery starts with "disconnect first".** Some worms leave a program that watches the stolen GitHub token and
+  erases your files when it stops working. The scan now flags that kind of watcher (a login item, service or scheduled
+  job that polls your token), and the recovery checklist opens with disconnecting the computer, then checking for
+  watchers, and only then cutting off access. Cutting off access now also revokes the whole OAuth authorization
+  (including the GitHub CLI) and ends with a check that it is really gone. The after-a-scan guides follow the same order.
+  Risky git settings (`core.fsmonitor`, `core.sshCommand`, `core.askPass`, `core.pager`, `core.editor`) now get their own
+  to-do instead of "Review this item".
+- **The GitHub check never shows green for something it could not read.** A repository whose protection could not be read
+  is "not checked" with the reason, missing SSH-key permission, network errors and rate limits are notes, the audit says
+  how old it is and is remembered per account, and the GitHub page and `ardvane branches list` tell apart "no audit yet",
+  "nothing open" and "some repositories could not be read". The change log says what was really added.
+- **Reports and issues are safe to post.** Text from a scanned repository can no longer inject links, mentions or HTML
+  into the report, and Ardvane refuses to open a second issue in the same repository (a double click returns the first).
+- **The fixer is safer.** It stops processes by the program they run, not by text that mentions a name, and re-checks
+  the process just before stopping it. Script clean-up in macOS app folders needs real evidence and is never part of
+  "remove malware too". Undo refuses to overwrite a file you edited after the fix (the command line can force it), checks
+  the fix history before touching anything, and the history is locked against two things writing at once. The fix list
+  shows "Automatically (remove malware mode)" for that mode.
+- **The detection list expires and can't be rolled back.** It is signed with an expiry (60 days, renewed weekly), an
+  expired list is not used, and Ardvane remembers the newest list it accepted so deleting its cache doesn't allow an old
+  one back. `python3 scanner/feed.py status` shows how old it is. Failed updates say why (no connection, a certificate
+  problem such as a company proxy, a bad signature, an older list, an expired list). Entries that would flag normal
+  files are refused: short or common-code markers and bare public-suffix or shared-platform hosts. A finding that exists
+  only because of the detection list is reported as `feed-indicator`, still blocks pushes, but is never quarantined
+  automatically and never used to delete history.
+- **The dashboard tells you when protection has gone quiet.** The Overview warns when the daily check has not run for more
+  than 2 days, when its machine checks did not run, or when the detection list is over 14 days old, and no longer says
+  you are protected while one of those is showing.
+- **The Windows daily check updates its detections.** A bug had silently skipped that step. It also needs Python 3.8+ and
+  the scheduled task uses the full path to PowerShell. The macOS helper app now keeps a log at `~/.checkrepo/launchd.log`,
+  and the macOS uninstaller stops with an error if it cannot clean your shell files. The daily check writes
+  `~/.checkrepo/daily-status.json` for the dashboard.
+- **What Ardvane says about itself is true.** The dashboard no longer says "nothing leaves this computer": Settings, Privacy
+  lists every service it contacts and why, and a test fails if the code contacts a host that list does not name.
+  `ardvane log` lists dashboard changes too (protection, the daily check, the app icon, updates, the settings that change
+  what it does on its own or looks up online) and says what it does not list. `ardvane doctor` shows a path under your home
+  as `~/...` and nothing else. An old git is flagged with a to-do ("Update git") and the advice says a plain clone is
+  affected too, not only a clone with submodules. Docs no longer overstate (pre-push, "scanned fully", Windows CI, Linux
+  daily check, the GitHub Action's "signed" releases and an unsourced statistic); new `docs/platforms.md` shows what each
+  system gets, and a test keeps quoted numbers and known-false phrases honest.
+- **Tests:** a detection corpus for each attack family with a clean-code gate (and a weekly workflow that scans popular
+  open-source projects), and end-to-end tests of the daily check, scan, install and uninstall in a throw-away home folder.
+  Tests never use your own git signing key.
+
+## 0.13.0
+
+**Close the cheap gaps: an old git is now flagged, tags and rulesets are watched, the sandbox is pinned and checked, and everything Ardvane changes is listed.**
+
+- **Old git is flagged (scan, daily check, `ardvane doctor`).** Git's security release of 10 Nov 2026 fixed a bug that
+  lets a repository run code on your computer while it is cloned (CVE-2026-111760). Cloning with submodules is the known
+  route, but a plain clone is affected too, so leaving out `--recurse-submodules` is not enough: update git. Ardvane compares
+  your git with the fixed release of its line (2.50.2, 2.51.3, 2.52.1 … 2.56.1) and tells you what to update. Safe clone
+  also refuses `--recurse-submodules` on a git that isn't fixed, before anything is downloaded
+  (`ARDVANE_ALLOW_OLD_GIT=1` overrides); a plain clone is not blocked, so the update is what protects you. On an Apple or Linux distribution git, which often
+  patch without changing the version number, it only warns and the clone goes ahead. The newest git found counts, because the daily check runs with a bare system PATH where only
+  the older system git is visible.
+- **Editor safety settings are watched.** The scan and the daily check now warn when VS Code runs a folder's automatic
+  tasks without asking, when Workspace Trust is off, or, for Cursor and Windsurf, when it isn't turned on (Cursor ships
+  with it off). Until now only the Protection page looked at this.
+- **Release tags (`ardvane branches protect --tags`, a switch in the protect dialog).** A second ruleset stops every tag
+  being rewritten or deleted, which is how the Trivy action was hijacked. Off by default, because a project that moves
+  a floating `v1` tag on purpose would have that step refused. Undo removes both rulesets.
+- **A removed ruleset is noticed.** The daily GitHub audit checks that every ruleset Ardvane added is still there and
+  switched on. If someone with admin rights removed or disabled it, that is a warning ("treat your token as stolen if it
+  wasn't you"). `ardvane branches check` does it on demand.
+- **Persistence audit.** The scan now also looks for things that start at every login and survive reinstalling a tool:
+  macOS LaunchAgents, Linux systemd user services, autostart entries and cron jobs that download and run code or run a
+  program from a hidden or temporary folder; shell start-up lines that fetch and run code; and git settings
+  (`core.fsmonitor`, `core.sshCommand`, `core.askPass`, `core.pager`, `core.editor`) that run one. Windows start-up entries are not covered yet.
+- **Sandbox image pinned.** The default image is pinned to an exact digest instead of the moving `node:22-bookworm` tag,
+  so what runs in your sandbox cannot change under you. It stays as it was until a release moves the pin.
+- **Sandbox checks before it starts.** It refuses to copy a folder into a Docker or Podman that points at another
+  computer, and stops with a clear message when there isn't room for the image. Fixed: a copied folder that is private to
+  you (mode 700) could not be taken over by the container.
+- **`ardvane log` lists the changes Ardvane makes**: fixes (with their undo), GitHub rulesets and issues, a rewritten
+  history pushed, protection and the daily check turned on or off (from the command line or the dashboard), the app icon,
+  updates to Ardvane, the settings that change what it does on its own or looks up online, and sandboxes opened. Not
+  listed: detection-list downloads and Ardvane's own reports and caches. It holds only names and short descriptions.
+  Kept in `~/.checkrepo/changes.jsonl`.
+- **`ardvane doctor`** prints versions and what is on or off (protection, git, editors, detection list, Docker),
+  with no user name, secret or path outside your home folder (a path under it is shown as `~/...`), so it can be pasted into a
+  bug report.
+- **"I ran something I don't trust" (To-do page).** Opens the recovery checklist in the right order and runs a quick scan
+  without waiting for a scan to find malware first. "I think I'm infected" now leads there.
+- Fixed: a failed fix now says why (the git protection fix failed repeatedly on one computer with only "git config failed").
+- Windows now installs `hostcheck.py` and `github_protect.py` too, which the clone check and the audit need.
+- 49 new tests. The tag ruleset and the removed-ruleset watch were also run against real GitHub (rewriting and deleting a tag were refused; removing the ruleset was noticed).
+
 ## 0.12.0
 
 **Four new tools: block force pushes, warn a repository's owner, open coding tests safely, and get off plain-text credentials.**

@@ -5,8 +5,8 @@ Contagious Interview campaigns.
 
 | File | Ecosystem | Count |
 |---|---|---|
-| [`npm.txt`](../scanner/lists/npm.txt) | npm (JavaScript) — typosquats of Tailwind / PostCSS / Vite add-ons, fake logger packages, fake company SDKs | 84 |
-| [`pypi.txt`](../scanner/lists/pypi.txt) | Python package names reported alongside them | 2 |
+| [`npm.txt`](../scanner/lists/npm.txt) | npm (JavaScript) — typosquats of Tailwind / PostCSS / Vite add-ons, fake logger packages, fake company SDKs | 98 |
+| [`pypi.txt`](../scanner/lists/pypi.txt) | Python package names reported alongside them | 5 |
 | [`packagist.txt`](../scanner/lists/packagist.txt) | Packagist (PHP) packages compromised through hijacked maintainer accounts | 10 |
 
 Researchers also report **more than 80 compromised Go modules** and several Python projects, but without a

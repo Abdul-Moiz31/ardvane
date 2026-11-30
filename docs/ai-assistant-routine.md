@@ -2,7 +2,10 @@
 
 A ready-made prompt for AI coding assistants or agents that can run scheduled tasks on your computer
 (schedule it daily, e.g. cron `0 9 * * *`). Replace `<your-github-username>` and adjust the folder list.
-Not needed for the kit to work — the scripts in `mac/` and `windows/` do the daily check on their own.
+Not needed for the kit to work — the scripts in `mac/` and `windows/` do the daily check on their own (Linux has
+no daily check script; this prompt is one way to get a regular check there, together with `ardvane scan`).
+The assistant reads what the check prints; it cannot confirm the check was complete, so the prompt below asks it to
+report anything that did not run.
 
 It complements `daily-check.sh` / `daily-check.ps1` by also checking your **GitHub account** for the worm's
 typical burst of pushes.
