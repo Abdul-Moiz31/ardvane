@@ -147,7 +147,8 @@ class Floor(Base):
         path = feed.floor_path()
         self.assertNotEqual(path, feed.CACHE)
         self.assertEqual(os.path.basename(path), "feed-floor.json")
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if sys.platform != "win32":                  # Windows has no owner-only file mode bits to check
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         with open(path) as f:
             self.assertEqual(json.load(f), {"sequence": 7})
 
