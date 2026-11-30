@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 
-HOME = tempfile.mkdtemp(prefix="watchers-test-")
+# Under the real home folder, not /tmp: a script in a temporary folder IS suspicious, and these tests need an ordinary place.
+HOME = tempfile.mkdtemp(prefix="watchers-test-", dir=os.path.expanduser("~"))
 os.environ["HOME"] = os.environ["USERPROFILE"] = HOME          # before hostcheck is imported
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import hostcheck  # noqa: E402

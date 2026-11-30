@@ -30,7 +30,8 @@ class HomeCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home, True)
 
     def run_check(self):
-        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, GIT_CONFIG_NOSYSTEM="1", ARDVANE_NO_FEED="1", ARDVANE_GIT_VERSION="git version 2.99.0")
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, APPDATA=os.path.join(self.home, "AppData", "Roaming"),
+                   GIT_CONFIG_NOSYSTEM="1", ARDVANE_NO_FEED="1", ARDVANE_GIT_VERSION="git version 2.99.0")
         env.pop("GIT_CONFIG_GLOBAL", None)
         r = subprocess.run([sys.executable, os.path.join(SCANNER, "hostcheck.py"), "--json"], capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -143,6 +144,8 @@ def load_hostcheck():
 hc = load_hostcheck()
 if sys.platform == "darwin":
     EDITORS = "Library/Application Support/%s/User/settings.json"
+elif sys.platform == "win32":
+    EDITORS = "AppData/Roaming/%s/User/settings.json"          # hostcheck reads %APPDATA% on Windows (set in run_check)
 else:
     EDITORS = ".config/%s/User/settings.json"
 

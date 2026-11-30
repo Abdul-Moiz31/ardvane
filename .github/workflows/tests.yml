@@ -23,44 +23,63 @@ jobs:
         with:
           python-version: "3.12"
       - name: Self-test (must-catch / must-warn / must-pass / security / consistency)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/run_tests.py
       - name: GitHub check (offline tests)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_github_check.py
       - name: Fixer (quarantine, undo, refusal of protected paths, modes)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_autofix.py
       - name: Git hooks (push scans the commits being pushed, never the working folder)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_hooks.py
       - name: Machine checks (worm persistence, wiper daemons, AI-agent configs, extensions) in a throw-away home folder
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_hostcheck.py
       - name: Safe install (what each command installs, offline OSV stand-in, the shell functions)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_safeinstall.py
       - name: History (every commit, branch and tag; clean history rewrites everything, push refuses races)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_history.py
       - name: Self-scan (Ardvane never raises an alarm about its own source, installed copy or records)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_selfscan.py
       - name: Branch protection, owner report, sandbox and credential audit (what they send, what they never touch)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_tools.py
       - name: GitHub Action driver (annotations, summary, exit codes, no workflow-command injection)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_ci.py
       - name: Detection feed (signatures, strict content checks, no rollback) and its source file
+        if: ${{ !cancelled() }}
         run: |
           python scanner/tests/test_feed.py
           python .github/scripts/build_feed.py --check
       - name: Hostile input (no hangs, files that could not be scanned are reported, BOM and UTF-16 settings, push checks every commit)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_robust.py
       - name: Fixer safety (look-alike processes are left alone, undo never overwrites your edits, locking)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_autofix_safety.py
       - name: Detection list expiry, rollback floor and entry guardrails
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_feed_guard.py
       - name: GitHub audit honesty (unreadable is never protected), report text safety, one issue per repository
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_github_honesty.py
       - name: Token watchers and the recovery order
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_watchers.py
       - name: Scripts end to end in a throw-away home (daily check, scan, install and uninstall, Windows scripts as text)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_scripts.py
       - name: Detection corpus (every attack family, a clean-code gate)
+        if: ${{ !cancelled() }}
         run: python scanner/tests/test_corpus.py
       - name: Python 3.8 syntax level (scanner, GitHub check, dashboard backend)
+        if: ${{ !cancelled() }}
         shell: bash
         run: for f in scanner/*.py app/dashboard.py app/backend/*.py; do python -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), feature_version=(3, 8))" "$f" || exit 1; done
 
@@ -93,12 +112,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Backend tests (API security checks, parsing, validation)
+        if: ${{ !cancelled() }}
         run: python app/tests/test_backend.py
       - name: Dashboard health notices and recovery checklist order
+        if: ${{ !cancelled() }}
         run: |
           python app/tests/test_selfhealth.py
           python app/tests/test_recovery.py
       - name: Docs claims (known-false statements and quoted numbers match the code)
+        if: ${{ !cancelled() }}
         run: python app/tests/test_docs_claims.py
 
   package:
