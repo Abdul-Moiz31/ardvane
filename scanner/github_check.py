@@ -542,15 +542,55 @@ def _maybe(client, path):
         return None
 
 
-def audit_account(client, repos, result, now=None, force=False):
-    """Self-hosted runners, deploy keys, webhooks, pending invitations, SSH keys and force-push protection."""
+def _probe(client, path):
+    """GET that says why it got nothing: (answer, None) or (None, kind). kind: "missing" (404), "refused" (403: the token
+    lacks admin rights or a permission), "rate" (GitHub's hourly limit) or "network" (no answer). Never raises."""
+    try:
+        return client.get(path), None
+    except RateLimited:
+        return None, "rate"
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "404" in msg or "not found" in msg or "not protected" in msg:
+            return None, "missing"
+        if "403" in msg or "forbidden" in msg or "not accessible" in msg or "admin" in msg or "scope" in msg:
+            return None, "refused"
+        return None, "network"
+
+
+def _why(kind):
+    return {"refused": "GitHub refused (the token needs admin access or a wider permission)",
+            "missing": "GitHub has no answer for it (an empty repository, or the branch is gone)",
+            "rate": "GitHub's hourly limit was reached", "network": "no answer from GitHub"}.get(kind, "unknown")
+
+
+def hours_ago(then):
+    """'checked 3 hours ago' for a time.time() stamp."""
+    mins = max(0, int((time.time() - float(then)) // 60))
+    if mins < 2:
+        return "checked just now"
+    if mins < 120:
+        return f"checked {mins} minutes ago"
+    return f"checked {mins // 60} hours ago"
+
+
+def audit_account(client, repos, result, now=None, force=False, login=""):
+    """Self-hosted runners, deploy keys, webhooks, pending invitations, SSH keys and force-push protection.
+    The result is remembered for a day per account (`login`): another account never sees it."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
+    login = (login or "").lower()
     cache = read_json(AUDIT_FILE, {})
+    if cache and str(cache.get("login", "")).lower() != login:
+        cache = {}                                  # an audit of another account
     if not force and cache and time.time() - cache.get("time", 0) < AUDIT_EVERY:
         progress("phase", text="account audit: using today's result (it runs once a day)")
         result["findings"] += [f for f in cache.get("findings", []) if isinstance(f, list) and len(f) == 3]
         result["notes"] += cache.get("notes", [])
+        result["notes"].append(f"the account audit (runners, keys, webhooks, force pushes) was {hours_ago(cache.get('time', 0))}; "
+                               "it re-runs after 20 hours, or at once with --rescan")
         result["exposed"] = cache.get("exposed", [])
+        result["unchecked"] = cache.get("unchecked", [])
+        result["audited_at"] = cache.get("time")
         return
     found, notes = [], []
     owned = [r for r in repos if (r.get("permissions") or {}).get("admin") and not r.get("archived")][:AUDIT_MAX_REPOS]
@@ -583,38 +623,64 @@ def audit_account(client, repos, result, now=None, force=False):
                 who = (inv.get("invitee") or {}).get("login", "?")
                 out.append(["WARNING", name, f"pending invitation for {who} to collaborate ({inv.get('permissions', '?')}) - cancel it unless you sent it"])
         branch = r.get("default_branch") or "main"
-        rules = _maybe(client, f"/repos/{name}/rules/branches/{branch}")
-        open_ = False
-        if isinstance(rules, list) and not any(isinstance(x, dict) and x.get("type") == "non_fast_forward" for x in rules):
-            prot = _maybe(client, f"/repos/{name}/branches/{branch}/protection")
-            open_ = not (isinstance(prot, dict) and not (prot.get("allow_force_pushes") or {}).get("enabled"))
-        return out, open_
+        rules, kind = _probe(client, f"/repos/{name}/rules/branches/{branch}")
+        open_, unchecked = False, None
+        if kind or not isinstance(rules, list):
+            unchecked = _why(kind) if kind else "GitHub gave an answer Ardvane could not read"
+        elif not any(isinstance(x, dict) and x.get("type") == "non_fast_forward" for x in rules):
+            prot, kind = _probe(client, f"/repos/{name}/branches/{branch}/protection")
+            if kind and kind != "missing":                   # 404 here is the normal "this branch has no classic protection"
+                unchecked = _why(kind)
+            else:
+                open_ = not (isinstance(prot, dict) and not (prot.get("allow_force_pushes") or {}).get("enabled"))
+        return out, open_, unchecked
 
     from concurrent.futures import ThreadPoolExecutor
-    unprotected, exposed = [], []
+    unprotected, exposed, unchecked = [], [], []
     progress("phase", text=f"auditing {len(owned)} repositories you administer", total=len(owned))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, (r, (out, open_)) in enumerate(zip(owned, pool.map(one, owned))):
+        for i, (r, (out, open_, why)) in enumerate(zip(owned, pool.map(one, owned))):
             found += out
+            if why:
+                unchecked.append({"repo": r["full_name"], "reason": why})
             if open_:
                 unprotected.append(r["full_name"])
                 exposed.append({"repo": r["full_name"], "branch": r.get("default_branch") or "main", "private": bool(r.get("private"))})
             progress("audited", repo=r["full_name"], done=i + 1, total=len(owned),
                      outcome="found" if any(f[0] == "DANGER" for f in out) else "warn" if out else "clean",
                      findings=[f[2][:120] for f in out][:3], force_push=open_)
-    for k in _maybe(client, "/user/keys") or []:
+    keys, kind = _probe(client, "/user/keys")
+    if kind:
+        notes.append("SSH keys on your account were not checked ("
+                     + ("needs the read:public_key permission: run `gh auth refresh -s read:public_key`" if kind in ("refused", "missing") else _why(kind)) + ")")
+    for k in keys or []:
         if isinstance(k, dict) and _recent(k.get("created_at"), now):
             found.append(["WARNING", "your account", f"SSH key '{k.get('title', '?')}' was added on {str(k.get('created_at'))[:10]} - delete it "
                           "(github.com/settings/keys) unless you added it"])
+    if getattr(client, "gh", None):             # a ruleset Ardvane added that was since removed or switched off is a warning sign
+        try:
+            import github_protect
+            found += github_protect.watch_findings(client)
+        except RateLimited:
+            raise
+        except Exception:
+            pass                                    # the watch must never break the audit
     if unprotected:
         notes.append(f"{len(unprotected)} of {len(owned)} repositories you administer let a stolen token force-push the default branch "
                      f"(e.g. {', '.join(unprotected[:3])}) - add a ruleset that blocks force pushes (`ardvane branches protect --all` does it)")
+    if unchecked:
+        notes.append(f"force-push protection was NOT checked for {len(unchecked)} of {len(owned)} repositories "
+                     f"(e.g. {unchecked[0]['repo']}: {unchecked[0]['reason']}) - they are not counted as protected")
     if len([r for r in repos if (r.get('permissions') or {}).get('admin')]) > AUDIT_MAX_REPOS:
         notes.append(f"the account audit covered the first {AUDIT_MAX_REPOS} repositories you administer")
-    write_json(AUDIT_FILE, {"time": time.time(), "findings": found, "notes": notes, "exposed": exposed, "admin": len(owned)})
+    stamp = time.time()
+    write_json(AUDIT_FILE, {"time": stamp, "login": login, "findings": found, "notes": notes, "exposed": exposed,
+                            "unchecked": unchecked, "admin": len(owned)})
     result["findings"] += found
     result["notes"] += notes
     result["exposed"] = exposed
+    result["unchecked"] = unchecked
+    result["audited_at"] = stamp
     result["audited"] = len(owned)
 
 
@@ -657,7 +723,7 @@ def check_account(client, cr, user, login, days, max_repos, rescan, all_branches
     repos.sort(key=lambda r: r.get("pushed_at") or "", reverse=True)          # most recently pushed first
     result["repos"] = len(repos)
     if login and login.lower() == user.lower() and getattr(client, "gh", None):   # your own account, through gh: the audit
-        audit_account(client, repos, result, force=rescan)
+        audit_account(client, repos, result, force=rescan, login=login)
     for full, what in worm_repos(repos):
         result["findings"].append(["DANGER", full, f"repository created by a Shai-Hulud worm to publish stolen secrets ({what[:60]}). "
                                    "Your tokens and keys were stolen: rotate them all, then make this repository private and delete it"])

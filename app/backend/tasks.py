@@ -2,7 +2,8 @@
 
 Rules
   * Every DANGER and every un-hidden WARNING becomes a task with steps (tasks_catalog.FINDING_RULES).
-  * The first DANGER also opens the recovery checklist (tasks_catalog.INCIDENT), in the guide's order.
+  * The first DANGER also opens the recovery checklist (tasks_catalog.INCIDENT), in the guide's order: isolate first, then
+    cut off access. While a token-watcher finding is open, "cut off access" shows a warning and can't be marked done.
   * Marked a finding as fixed, but a later scan or daily check still finds it? The task reopens and says so.
   * A warning about a state (a folder it can't read, a setting) closes itself once a newer daily check no longer finds
     it. Warnings about an event ("changed in the last 24 hours") and every DANGER stay until you mark them done.
@@ -19,9 +20,14 @@ import time
 from . import reports
 from .config import TASKS
 from .system import read_json, short_hash, write_private
-from .tasks_catalog import INCIDENT, RECURRING, SETUP, rule_for
+from .tasks_catalog import INCIDENT, RECURRING, SETUP, WATCHER_FINDING, WATCHER_WARNING, rule_for
 
+CUT_ACCESS = "incident-2-cut-access"
 _lock = threading.Lock()
+
+
+class Blocked(ValueError):
+    """A step that has to wait: finishing it now could set off a token watcher."""
 DAY = 86400
 CATALOG = {t["id"]: t for t in INCIDENT + SETUP + RECURRING}
 POSITION = {tid: i for i, tid in enumerate(CATALOG)}          # keep the catalog's (= the guide's) order
@@ -158,13 +164,25 @@ def _open_incident(tasks, evidence_time, now):
     """Open the recovery checklist for evidence seen at `evidence_time` — unless it's already open, or was finished
     after that evidence. Returns True when the list changed."""
     existing = [tasks.get(t["id"]) for t in INCIDENT]
-    finished = all(e and e.get("done_at") for e in existing)
+    missing = [t["id"] for t, e in zip(INCIDENT, existing) if e is None]
+    finished = not missing and all(e.get("done_at") for e in existing)
     last_done = max((e["done_at"] for e in existing if e and e.get("done_at")), default=0)
-    if any(e is None for e in existing) or (finished and evidence_time > last_done):
+    if len(missing) == len(INCIDENT) or (finished and evidence_time > last_done):
         for t in INCIDENT:
             tasks[t["id"]] = {"kind": "incident", "created": now, "steps_done": [], "done_at": None}
         return True
+    if missing:                       # a step added since this list was opened: keep the progress already made
+        every_other_done = all(e.get("done_at") for e in existing if e)
+        for tid in missing:
+            tasks[tid] = {"kind": "incident", "created": now, "steps_done": [],
+                          "done_at": now if every_other_done else None, "resolution": "fixed" if every_other_done else None}
+        return True
     return False
+
+
+def open_watchers(tasks):
+    """Open to-do items that mean a token watcher may be present."""
+    return [t for t in tasks.values() if t.get("kind") == "finding" and not t.get("done_at") and WATCHER_FINDING.search(t.get("text", ""))]
 
 
 def start_incident():
@@ -194,7 +212,7 @@ def _view(tid, st, now):
             "steps": [{"text": s, "link": l, "done": i in done} for i, (s, l) in enumerate(steps)],
             "finding": st.get("text", ""), "path": st.get("path", ""), "created": st.get("created"),
             "done_at": st.get("done_at"), "resolution": st.get("resolution"), "reopened": st.get("reopened", ""),
-            "status": "done" if st.get("done_at") else "open", "due_at": None, "auto": bool(CATALOG.get(tid, {}).get("auto"))}
+            "status": "done" if st.get("done_at") else "open", "blocked": "", "due_at": None, "auto": bool(CATALOG.get(tid, {}).get("auto"))}
     if group == "routine":
         every = CATALOG[tid]["every_days"]
         last = st.get("done_at")
@@ -204,6 +222,16 @@ def _view(tid, st, now):
     return view
 
 
+def _guard_cut_access(views, tasks):
+    """While a token watcher is open: warn at the top of the cut-access step and mark it blocked (set_done refuses it)."""
+    if not open_watchers(tasks):
+        return
+    for v in views:
+        if v["id"] == CUT_ACCESS and v["status"] == "open":
+            v["detail"] = WATCHER_WARNING + v["detail"]
+            v["blocked"] = "Deal with the possible token watcher in your to-do list first (isolate this computer, then quarantine it)."
+
+
 ORDER = {"incident": 0, "finding": 1, "setup": 2, "routine": 3}
 LEVEL_ORDER = {"danger": 0, "warn": 1, "info": 2}
 
@@ -211,6 +239,7 @@ LEVEL_ORDER = {"danger": 0, "warn": 1, "info": 2}
 def overview(data, now=None):
     now = now or time.time()
     views = [v for v in (_view(tid, st, now) for tid, st in data["tasks"].items()) if v]
+    _guard_cut_access(views, data["tasks"])
     views.sort(key=lambda v: (ORDER[v["group"]], LEVEL_ORDER.get(v["level"], 3), POSITION.get(v["id"], -v["created"] or 0)))
     open_ = [v for v in views if v["status"] == "open"]
     incident = [v for v in views if v["group"] == "incident"]
@@ -253,6 +282,9 @@ def resolve_path(path):
 
 
 def set_done(tid, done, resolution="fixed"):
+    if done and tid == CUT_ACCESS and open_watchers(_load()["tasks"]):
+        raise Blocked("A possible token watcher is still open: isolate this computer and quarantine it before cutting off access.")
+
     def apply(st):
         if done:
             st.update(done_at=time.time(), resolution=resolution, reopened="")

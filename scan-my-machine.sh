@@ -52,7 +52,15 @@ say "${B}Ardvane — machine scan${X}  ${D}$(date '+%Y-%m-%d %H:%M') · read-onl
 
 # ------------------------------------------------------------------ 1. known malware locations
 # machine checks shared with the daily check (malware list, worm persistence, AI-agent configs, extensions)
-HOST=""; [ -n "$PY" ] && [ -f "$HOSTCHECK" ] && HOST="$("$PY" "$HOSTCHECK" 2>/dev/null)"
+# A run that fails must never look like a clean result: it becomes one clear warning (printed in section 1).
+HOST=""; HOSTWHY=""
+if [ -z "$PY" ]; then HOSTWHY="Python 3.8 or newer was not found"
+elif [ ! -f "$HOSTCHECK" ]; then HOSTWHY="scanner/hostcheck.py is missing from this copy of Ardvane"
+else
+  herr="$(mktemp 2>/dev/null || echo /dev/null)"
+  HOST="$("$PY" "$HOSTCHECK" 2>"$herr")" || { HOSTWHY="hostcheck.py crashed: $(tail -n 1 "$herr" 2>/dev/null | cut -c1-120)"; HOST=""; }
+  [ "$herr" = /dev/null ] || rm -f "$herr"
+fi
 host() {  # host GROUP: report hostcheck's findings for one section
   while IFS=$'\t' read -r lvl text path group; do
     [ "$group" = "$1" ] || continue
@@ -69,6 +77,7 @@ for p in "$HOME/Library/Application Support/VSCodeUpdater" "$HOME/.node_modules"
   [ -z "$HOST" ] && [ -e "$p" ] && bad "found: ${p/#$HOME/~}" "$p"     # without Python; hostcheck reads the full list
 done
 host malware
+[ -n "$HOSTWHY" ] && chk "Machine checks could not run: $HOSTWHY. Startup items, AI-agent settings, editor extensions and the malware list were not checked."
 # loose scripts dropped into Application Support (the dropper hid in a folder with an innocent name)
 if [ -d "$HOME/Library/Application Support" ] && [ -n "$PY" ]; then
   while IFS= read -r f; do
@@ -83,7 +92,7 @@ PYEOF
   done < <(find "$HOME/Library/Application Support" -maxdepth 2 -type f \( -name "*.js" -o -name "*.cjs" -o -name "*.mjs" \) -size +10k 2>/dev/null \
            | grep -vE "/Application Support/(Code|Cursor|Windsurf|Claude|Google|Slack|Notion|Microsoft|Docker|Linear|Figma|Discord|BraveSoftware|Arc|Chromium|Firefox|Electron|JetBrains)/")
 fi
-[ $danger -eq $n ] && okay "none"
+[ $danger -eq $n ] && [ -z "$HOSTWHY" ] && okay "none"
 
 # ------------------------------------------------------------------ 2. processes
 head1 "2. Running processes"
@@ -242,6 +251,12 @@ else
   say "${G}${B}RESULT: CLEAN — no signs of this malware.${X}"
   code=0
 fi
+if [ "$OS" = "Darwin" ]; then gaps="programs listening for connections, and anything inside folders macOS blocked this scan from reading"
+else gaps="no daily scheduler, editors other than VS Code and Cursor, and systemd system services"; fi
+[ $QUICK -eq 1 ] && gaps="your projects and installed packages (quick scan), $gaps"
+age="$([ -n "$PY" ] && [ -f "$KIT/scanner/feed.py" ] && "$PY" "$KIT/scanner/feed.py" status 2>/dev/null | head -n 1)"
+case "$age" in "Detection list:"*) ;; *) age="Detection list: age unknown" ;; esac
+say "Coverage: not checked here: $gaps. $age."
 say "Protect yourself from now on (scans every clone/pull/push automatically):  $PROTECT"
 say "${D}Report saved: $REPORT${X}"
 ev R "$code" "$REPORT"

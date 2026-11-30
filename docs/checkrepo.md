@@ -8,8 +8,8 @@ anything from the folder it scans, so it is safe to point at an infected project
 
 | | Command | Status |
 |---|---|---|
-| **macOS / Linux** | `bash mac/install.sh` (preview first with `--dry-run`) | ✅ tested |
-| **Windows** | `powershell -ExecutionPolicy Bypass -File windows\install.ps1` (preview with `-DryRun`) | 🧪 beta — written carefully but not yet tested on real Windows. Please report results in Issues. |
+| **macOS / Linux** | `bash mac/install.sh` (preview first with `--dry-run`) | ✅ tested (Linux has no daily check; see [platforms](platforms.md)) |
+| **Windows** | `powershell -ExecutionPolicy Bypass -File windows\install.ps1` (preview with `-DryRun`) | 🧪 beta — the automatic tests parse the scripts and dry-run the installer, but real-world use is limited. Please report results in Issues. |
 
 Requirements: `git` and Python 3.8+. Open a **new terminal** afterwards and run `checkrepo --version`.
 
@@ -24,7 +24,7 @@ Installer options: `--dry-run` / `-DryRun` (preview), `--no-npm`, `--no-editor`,
 | Piece | What it does |
 |---|---|
 | `checkrepo` command | Scan any folder: `checkrepo ~/Downloads/some-project` |
-| Global git hooks (`core.hooksPath`) | **After** `git clone` / `pull` / `checkout`: scans and warns. **Before** `git push`: blocks the push if malware is found, so it can't spread from your machine. Then hands over to the repo's own hooks, so they keep working. |
+| Global git hooks (`core.hooksPath`) | **After** `git clone` / `pull` / `checkout`: scans and warns. **Before** `git push`: scans every commit in the pushed range (not only the latest files) and blocks the push if malware is found, so it can't spread from your machine. It also blocks when Python or the scanner is missing or the scan can't finish, rather than letting the push through unchecked (to allow that, set `ARDVANE_HOOK_FAILOPEN=1`, or use `git push --no-verify` once). Then hands over to the repo's own hooks, so they keep working. |
 | Safe clone (`git clone` in your terminal) | Downloads the repo **without writing project files**, scans a private copy, and only writes the files if clean. If malware is found the clone is **blocked** and the download goes to the Trash / Recycle Bin. |
 | npm hardening | `ignore-scripts=true` — packages can't run install scripts on your machine. Per trusted project, if needed: `npm install --ignore-scripts=false` |
 | Editor hardening (VS Code / Cursor / Windsurf) | Automatic tasks **off**, Workspace Trust **on** — opening a folder can't silently run code. |
@@ -38,7 +38,7 @@ and is safe to run again.
 | Severity | Meaning | Effect with the git hooks |
 |---|---|---|
 | 🛑 **DANGER** | Specific evidence of the campaign | Blocks safe-clone and push |
-| ⚠️ **WARNING** | Unusual, but can be legitimate — worth a look | Shown, never blocks |
+| ⚠️ **WARNING** | Unusual, but can be legitimate — worth a look. Also used for files that could not be scanned (`not-scanned`) | Shown, never blocks |
 | ✅ clean | Nothing found | Silent |
 
 Rules (each is covered by the self-test in `tests/`):
@@ -57,8 +57,8 @@ Rules (each is covered by the self-test in `tests/`):
 5. **Known campaign markers** — obfuscator strings, XOR keys, blockchain dead-drop wallets, C2 hosts and IPs
    (IPs only match as standalone addresses, never inside version numbers), exact SHA-256 fingerprints of known payloads.
 6. **Worm traces** — `temp_auto_push.bat`, `temp_interactive_push.bat`, a `.gitignore` hiding them, a `config.bat` that pushes.
-7. **Malicious packages** — 84+ known-bad npm names in `package.json` (including `npm:` aliases) **and lockfiles**
-   (npm, pnpm incl. v6, yarn, bun; up to 50 MB). Look-alikes such as `tailwind-merge` are not matched.
+7. **Malicious packages** — 98 known-bad npm names in `package.json` (including `npm:` aliases) **and lockfiles**
+   (npm, pnpm incl. v6, yarn, bun; up to 50 MB). Config files that start with a byte-order mark or are saved as UTF-16 are read correctly; one that can't be parsed is reported, not skipped. Look-alikes such as `tailwind-merge` are not matched.
 8. **Install scripts** that download and run code (`curl … | sh`, PowerShell `iwr | iex`, `base64 -d | sh`).
 9. **Oct 2026 variant** — a root-level `api.js` holding a hex-string-array loader on one huge line.
 10. **Implant file names** — `MicrosoftSystem64*`, `SvcHostUpdate.py/.js`, `MicrosoftCLROptimization.vbs`, `fa-solid-NNN.llf`.
@@ -93,9 +93,15 @@ Rules (each is covered by the self-test in `tests/`):
     `pdm.lock` and `setup.py/cfg` — also in the git hooks, safe clone and the GitHub Action, not only the machine scan.
 
 In a git repository it scans what the repo contains (tracked files + new non-ignored files — including anything
-committed inside `node_modules`), skipping build output that git ignores — typically 0.1–0.7 s per repo. Any other
-folder (e.g. an unzipped download) is scanned fully. It runs git with `core.fsmonitor` and hooks disabled, so a
+committed inside `node_modules`), skipping build output that git ignores — typically 0.1–0.7 s per repo. **Files that
+`.gitignore` hides are therefore not scanned**, and a folder that has a `.git` directory is treated this way even if you
+only downloaded it, so malware placed in an ignored file is missed. For an unzipped download that has no `.git`
+folder, every file is scanned (except as listed next). It runs git with `core.fsmonitor` and hooks disabled, so a
 booby-trapped `.git/config` in a scanned folder can't make it run anything.
+
+**Files it could not scan.** A file that can't be read, is larger than 5 MB, can't be decoded as text, or a git
+history path with an unusual name is not silently skipped. The scan reports a `not-scanned` warning and prints a
+`Not scanned:` line, so "no findings" never hides a gap.
 
 ## If it says DANGER
 
@@ -113,7 +119,7 @@ Measured during development (see the main README for the full method):
 | Same samples with every known marker and fingerprint switched off (behaviour rules only) | **71 / 71 detected** |
 | 18 popular open-source projects (106,225 files: Font-Awesome, Babel, Webpack, Prettier, ESLint, Vite, Jest, javascript-obfuscator, VS Code samples…) | **0 false alarms** |
 | A developer's own 14 projects including all installed packages (~240,000 files) | **0 false alarms**, 1 real leftover found |
-| Built-in self-test (`python3 scanner/tests/run_tests.py`) | 134 cases: must-catch, must-warn, must-stay-quiet, plus security and consistency checks |
+| Built-in self-test (`python3 scanner/tests/run_tests.py`) | over 140 detection checks: must-catch, must-warn, must-stay-quiet, plus security and consistency checks |
 
 ## Limits — please read
 
@@ -123,6 +129,7 @@ Measured during development (see the main README for the full method):
 - Clones made with **GUI buttons** (VS Code "Clone Repository", GitHub Desktop) get the after-clone warning, not the block.
 - Malware already running on your machine can skip git hooks. Combine the kit with the account protections in
   [`after-a-scan/hardening-checklist.md`](after-a-scan/hardening-checklist.md).
+- Detection-list findings (the signed list of new indicators) are reported only: they never start an automatic quarantine or a history rewrite. The list expires, and Ardvane warns you when the copy on this computer is old.
 - With `--recurse-submodules`, submodules are scanned after they are fetched (and the clone is moved away if one is infected).
 
 ## Compatibility notes
@@ -139,7 +146,7 @@ Measured during development (see the main README for the full method):
 
 ## False alarm?
 
-`git push --no-verify` (push) or `command git clone …` / `git.exe clone …` (clone) skip the check once.
+`git push --no-verify` (push; this skips the whole check) or `command git clone …` / `git.exe clone …` (clone) skip the check once.
 To permanently allow one specific file, add its SHA-256 to `~/.config/checkrepo/allowlist`
 (`shasum -a 256 <file>` / `Get-FileHash <file>`). It is allowed by exact content, so if the file changes it is checked again.
 Please also open an issue so the rule can be improved.

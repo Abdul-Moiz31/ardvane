@@ -42,7 +42,7 @@ of affected repositories and owners, and later spread to npm, Packagist, Go modu
 - Scan before you open: `checkrepo <folder>` — and let this kit's **git hooks** and **safe clone** do it automatically ([checkrepo.md](../checkrepo.md)).
 - VS Code / Cursor: automatic tasks **off**, Workspace Trust **on** (the kit's installer sets this).
 - GitHub **rulesets**: block force-pushes on all branches and require signed commits — even a stolen token then can't rewrite your history.
-- If you're infected: [`../after-a-scan/if-danger-found.md`](../after-a-scan/if-danger-found.md) — cut off access *before* cleaning.
+- If you're infected: [`../after-a-scan/if-danger-found.md`](../after-a-scan/if-danger-found.md) — disconnect first, check for token watchers, then cut off access *before* cleaning (revoking first can trigger a wiper in some worms).
 
 ## Timeline (as reported)
 

@@ -6,7 +6,7 @@ import { toast, confirmBox, showError } from '../feedback.js';
 import { fmtTime, plural } from '../format.js';
 import { ring } from '../charts.js';
 import { S, applyTasks, loadTasks, fileManagerLabel } from '../store.js';
-import { reveal } from '../actions.js';
+import { reveal, startScan } from '../actions.js';
 import { fixesCard } from '../fixes.js';
 
 /**
@@ -27,7 +27,7 @@ export function renderTodo() {
   const head = pageHead('To-do', 'Practical steps from your scans and checks. Tick each one off when you\'ve done it.');
   if (!S.tasks) { loadTasks(); return [head, h('div', { class: 'card' }, skeleton(4))]; }
   const all = /** @type {Task[]} */ (S.tasks.tasks);
-  const out = [head, fixesCard('Fix these first — the app can do it for you'), progress(all)];
+  const out = [head, suspectCard(all), fixesCard('Fix these first — the app can do it for you'), progress(all)];
   for (const sec of SECTIONS) {
     const items = all.filter(t => t.group === sec.key);
     const open = items.filter(t => t.status === 'open');
@@ -43,6 +43,28 @@ export function renderTodo() {
       done.length ? collapsed(`Done (${done.length})`, done.map(taskCard)) : null));
   }
   return out;
+}
+
+/** The way in when nothing has found malware yet, but the person knows they ran a fake test or a strange command.
+ *  @param {Task[]} all */
+function suspectCard(all) {
+  if (all.some(t => t.group === 'incident' && t.status === 'open')) return null;
+  const btn = button('I ran something I don\'t trust', () => busy(btn, startIncidentFlow), 'btn-sm', 'shieldAlert');
+  return h('div', { class: 'card card-pad row' },
+    h('div', { class: 'grow' },
+      h('h2', { text: 'Think you ran something you shouldn\'t have?' }),
+      h('p', { class: 'muted', text: 'A coding test from a recruiter, a command from a stranger, an install that did something odd. This opens the recovery checklist in the right order and runs a quick scan. You don\'t have to wait for a scan to find malware first.' })),
+    btn);
+}
+
+async function startIncidentFlow() {
+  if (!await confirmBox('Open the recovery checklist?', 'It lists what to do, in order: cut off access first, then clean up. It also runs a quick scan. Nothing on your computer is changed by this.', 'Open it')) return;
+  try {
+    applyTasks(await api('/api/incident', {}));
+    toast('Recovery checklist opened');
+    await startScan('quick');
+    location.hash = '#todo';                      // the checklist is what to read now; the scan keeps running behind it
+  } catch (e) { showError(e); }
 }
 
 /** @param {Task[]} all */

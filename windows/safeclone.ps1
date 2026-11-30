@@ -45,6 +45,16 @@ $url = $pos | Select-Object -First 1
 $dest = $null
 if ($pos.Count -ge 2) { $dest = $pos[1] } elseif ($url) { $dest = ($url.TrimEnd('/') -split '[/:\\]')[-1] -replace '\.git$', '' }
 $py = Find-Python
+# On a git from before the November 2026 security release a clone can run a repository's code during the clone itself, before
+# any scan could happen (CVE-2026-111760). Submodules are the known route and a plain clone is affected too; only the recursive
+# clone is refused here (ARDVANE_ALLOW_OLD_GIT=1 overrides), and the scan and the daily check tell you to update git.
+if ($recurse -and $py -and (Test-Path $Checkrepo)) {
+    $hostcheck = Join-Path (Split-Path $Checkrepo) 'hostcheck.py'
+    if (Test-Path $hostcheck) {
+        $why = Invoke-Native { & $py.Exe @($py.Args) $hostcheck --git-recursive-ok 2>&1 }
+        if ($LASTEXITCODE -eq 1) { Write-Host ("Ardvane: not cloning with submodules: " + ($why -join ' ')) -ForegroundColor Red; exit 1 }
+    }
+}
 if ($passthrough -or -not $GitExe -or -not $py -or -not (Test-Path $Checkrepo) -or -not $url -or -not $dest -or (Test-Path $dest)) {
     # nothing to protect (bare / no-checkout) or can't run safely - normal clone; the post-checkout git hook still scans
     & $GitExe clone @CloneArgs; exit $LASTEXITCODE

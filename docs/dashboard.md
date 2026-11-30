@@ -1,7 +1,9 @@
 # Ardvane — the dashboard
 
 A window for everything the kit does: scan, see results, turn protection on and off, choose when the daily check
-runs, read the guides. It runs **only on your computer**, with no account and no tracking.
+runs, read the guides. The dashboard runs **on your computer**, with no account and no tracking, and nothing about your
+computer is uploaded. Features that look something up online (GitHub, OSV.dev, npm, PyPI, the sandbox's container image)
+do it only when you use them and send only repository or package names; **Settings → Privacy** lists each one.
 
 ## Open it
 
@@ -16,13 +18,13 @@ from Launchpad, Spotlight or the Dock like any other app.
 
 Choose light, dark, or Auto (it follows your computer) at the bottom of the menu.
 
-The dashboard closes itself about 20 minutes after you stop using it. Clicking the icon (or typing `ardvane`) opens it again.
+The dashboard closes itself about 20 minutes after you close the page. While a tab is open the page keeps checking in every 30 seconds, so it stays running (it also stays running during a scan). Clicking the icon (or typing `ardvane`) opens it again.
 
 ## What's in it
 
 | Page | What you can do |
 |---|---|
-| **Overview** | The security dashboard: one status, four numbers (threats, items to review, protection, next daily check), a single "Needs your attention" list combining fixes and to-dos, and the last 30 days as a chart. |
+| **Overview** | The security dashboard: one status, four numbers (threats, items to review, protection, next daily check), notices when the checking itself has stopped working (the daily check has not run for more than 2 days, its machine checks did not run, or the detection list is more than 14 days old; each can be hidden for the day), a single "Needs your attention" list combining fixes and to-dos, and the last 30 days as a chart. |
 | **To-do** | Concrete steps, each with a checkbox. Every finding becomes a short checklist, a DANGER opens the full recovery checklist (in the guide's order), one-time setup steps (2FA, Vigilant mode, rulesets…) and weekly / monthly routine checks. |
 | **Scan** | Full or quick scan; your whole home folder or only your project folders; optionally your GitHub account and the repositories you listed. Live progress, then the results grouped by check, with *Show in Finder / Explorer* and *What to do* buttons. Mark harmless warnings as yours to hide them next time. |
 | **GitHub** | Block force pushes: one click adds a ruleset to each repository the last GitHub check found open (undo any time). Tell the owner: for a repository shared with you that carries malware, scan it and get the report its owner needs, to copy, save or open as an issue. Needs the GitHub CLI signed in. |
@@ -63,7 +65,7 @@ Scans tell you what's wrong; the to-do list makes sure something is done about i
 - **Routine checks** come back on schedule: your GitHub security log and access every week, and your editor extensions
   and kit updates every month.
 
-The menu shows how many steps are open, and the Overview shows the next three. Progress is saved in
+The menu shows how many steps are open, and the Overview shows the next five things that need your attention (fixes first, then to-dos). Progress is saved in
 `~/.checkrepo/tasks.json`. The steps themselves live in `app/backend/tasks_catalog.py`, so adding one is a data change.
 
 ## Fixes — let the app do it
@@ -74,7 +76,7 @@ Some problems the kit can fix for you. Choose how in **Settings → Fixes**:
 |---|---|
 | **Ask me** (default) | Each fixable problem gets a **Fix…** button that shows exactly what will change before anything happens. |
 | **Automatic: safe fixes** | Your editor, npm and git settings, and malware in known malware locations, as soon as a scan or the daily check finds them. |
-| **Automatic: remove malware too** | Everything Ardvane finds is removed as soon as it is found: malware processes are stopped, malware files and extensions quarantined, injected code cut out of your projects. You get a summary and can undo each one. |
+| **Automatic: remove malware too** | What Ardvane finds is dealt with as soon as it is found: malware files and extensions are quarantined and injected code is cut out of your projects, and a running process is stopped only when it is identified by the program it runs, never by matching text in a command line. You get a summary and can undo each one except a stopped process. |
 | **Off** | Only report; you fix everything yourself. |
 
 | Fix | Ask me | Automatic: safe | Automatic: remove malware |
@@ -92,14 +94,17 @@ Some problems the kit can fix for you. Choose how in **Settings → Fixes**:
 
 How it stays safe:
 
-- **Nothing is deleted.** Malware is moved to `~/.checkrepo/quarantine` with a record of where it came from, and made
-  non-executable. It is kept as evidence and can be restored.
-- **Everything can be undone** from **Protection → Fix history**, except stopping a process.
+- **Malware files are moved, not deleted.** They go to `~/.checkrepo/quarantine` with a record of where they came from, and
+  are made non-executable. They are kept as evidence and can be restored. Stopping a process cannot be undone, and an
+  undo of an editor setting can remove a settings file that did not exist before the fix.
+- **Almost everything can be undone** from **Protection → Fix history**, except stopping a process. Undo refuses to
+  overwrite a file you have edited since the fix.
 - **Fixes only act on what the fixer detects itself**: a fixed list of known malware paths, exact malware file names,
   the settings the kit manages, and project folders that `checkrepo` still flags at the moment of the fix. Paths are
   never taken from text inside a scanned file. A symlink is moved as a link, never followed. Protected places
   (`~/.ssh`, keychains, your home folder itself and the like) are refused.
-- **Every fix is checked afterwards.** It only counts as done if the problem is gone.
+- **Every fix is checked afterwards.** The same detection runs again, and the fix only counts as done if that finding is
+  gone. This shows the finding went away, not that nothing else changed.
 - **The recovery checklist still opens.** Removing malware doesn't undo what it already stole, so the to-do list keeps
   you on the GitHub and secrets steps.
 
@@ -156,6 +161,8 @@ With protection on, `npm`, `npx`, `pnpm`, `yarn`, `bun` and `pip` check packages
 - **It never breaks your package manager:** commands that don't install (`npm run dev`) pass straight through, and if
   the check itself fails, the command runs as normal. Bypass once, only if you are sure: `command npm install ...`
   (PowerShell: `npm.cmd install ...`).
+- **What it does not cover:** `python -m pip`, `uv`, `pipx`, `yarn global`, `npm create` / `npm init`, and packages
+  given as a git address or URL are not checked.
 
 ## Detections that keep up
 
@@ -166,9 +173,9 @@ list you have, has an **Update now** button, and can turn automatic updates off.
 `ardvane update-detections`.
 
 The list is used only if it carries Ardvane's Ed25519 signature (checked by the app itself, against a key built into
-it) and is newer than the copy you already have. It can only add detections - never remove one, and never name files
-for Ardvane to move or change - so the worst a bad list could do is raise false alarms, and the signature stops even
-that. If an update fails, the last good copy is used. How entries get into the list: [feed/README.md](../feed/README.md).
+it) and is newer than the copy you already have. It can only add detections, never remove one. A detection from the list never moves or deletes anything by itself:
+it is reported, and you decide. The list also expires: when the copy on this computer is more than 14 days old,
+the Overview says so. The signature stops a forged list. If an update fails, the last good copy is used. How entries get into the list: [feed/README.md](../feed/README.md).
 
 ## Security design
 
@@ -177,14 +184,16 @@ The dashboard can change protection settings, so it is locked down like a small 
 - It listens on **127.0.0.1 only**, on a random port. Nothing on your network can reach it.
 - Every request needs a **random key** created when the dashboard starts. The key reaches your browser in the URL
   fragment (`#…`). Browsers never send that part to any server, and the page removes it from the address bar right away.
-- Requests from **other websites are refused**. The `Host` header must be `127.0.0.1:<port>` (this stops DNS
+- Requests from **other websites are refused**. The `Host` header must be `127.0.0.1:<port>` or `localhost:<port>` (this stops DNS
   rebinding), cross-site `Origin`s are rejected, and changes must be sent as JSON (a hidden form can't do that).
 - A strict **Content-Security-Policy** means only the dashboard's own scripts and styles can run, and the page can't
   be embedded in another site.
 - It only accepts **paths it listed itself**. It shows only reports and guides it listed, and opens only files a scan
   reported.
-- It **changes nothing itself**. Turning protection on or off and scheduling the daily check run the same reviewed
-  scripts as the terminal commands (`mac/` or `windows/`), and the installer's dry run is shown first.
+- **It can change things, so every change is asked for.** Turning protection on or off and scheduling the daily check run
+  the same reviewed scripts as the terminal commands (`mac/` or `windows/`), and the installer's dry run is shown first.
+  Fixes, GitHub changes (rulesets, issues), settings, stopping a process and updating Ardvane run inside the dashboard's
+  own process, only when you press the button (or when you chose an Automatic fix mode).
 - **No dependencies**: Python's standard library on the backend, plain JavaScript modules in the browser. There is
   no npm, no build step and no CDN, so what you read in `app/` is exactly what runs.
 
@@ -196,7 +205,7 @@ app/
 ├── backend/            Python standard library only
 │   ├── server.py       HTTP server, security checks, API routes
 │   ├── scanjob.py      runs scan-my-machine and the GitHub check in the background, parses their events
-│   ├── status.py       read-only protection status
+│   ├── status.py       read-only protection status and the self-health check (is the daily check still running?)
 │   ├── actions.py      runs the kit's install / routine scripts
 │   ├── tasks.py        the to-do list rules · tasks_catalog.py  the steps (data only)
 │   ├── fixes.py        dashboard side of scanner/autofix.py (one implementation for app and daily check)

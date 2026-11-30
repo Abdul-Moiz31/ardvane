@@ -1,6 +1,7 @@
 name: feed
 
-# Publishes Ardvane's signed detection feed when feed/indicators.json changes on main (see feed/README.md).
+# Publishes Ardvane's signed detection feed when feed/indicators.json changes on main, and once a week even when it
+# did not (see feed/README.md): each signature carries an expiry date 60 days out, so it has to be renewed.
 #
 # The signing key is a secret of the `feed` environment, which only workflows on main can use, so a stolen GitHub
 # token (or a workflow on another branch) can't sign a feed. Every installed Ardvane checks the signature against the
@@ -9,6 +10,8 @@ on:
   push:
     branches: [main]
     paths: ["feed/**"]
+  schedule:
+    - cron: "17 4 * * 1"     # Mondays 04:17 UTC: a fresh signature and expiry; the sequence (build time) always rises
   workflow_dispatch:
 
 permissions:

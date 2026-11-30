@@ -103,9 +103,9 @@ export function historyCard() {
     const state = e.undone_at ? pill('neutral', 'Undone') : e.ok ? pill('ok', e.verified ? 'Fixed · checked' : 'Fixed', 'check') : pill('danger', 'Failed');
     const undoBtn = e.ok && e.undoable && !e.undone_at ? button('Undo', () => busy(undoBtn, () => undo(e)), 'btn-sm btn-ghost', 'refresh') : null;
     return h('div', { class: 'list-row' },
-      h('div', { class: 'row-icon ' + (e.ok && !e.undone_at ? 'ok' : '') }, icon(e.how === 'auto' ? 'clock' : 'check')),
+      h('div', { class: 'row-icon ' + (e.ok && !e.undone_at ? 'ok' : '') }, icon(e.how === 'auto' || e.how === 'auto-all' ? 'clock' : 'check')),
       h('div', { class: 'grow' }, h('div', { class: 'title', text: e.title }),
-        h('div', { class: 'desc', text: `${e.how === 'auto' ? 'Automatically' : 'By you'} · ${fmtTime(e.time)}${e.error ? ' · ' + e.error : ''}` })),
+        h('div', { class: 'desc', text: `${e.how === 'auto' ? 'Automatically' : e.how === 'auto-all' ? 'Automatically (remove malware mode)' : 'By you'} · ${fmtTime(e.time)}${e.error ? ' · ' + e.error : ''}` })),
       state, undoBtn);
   })) : empty('check', 'Nothing has been fixed yet.');
   return card('Fix history', 'refresh', body, h('span', { class: 'muted small', text: 'Quarantined files: ~/.checkrepo/quarantine' }));

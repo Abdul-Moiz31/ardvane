@@ -30,6 +30,16 @@ function Scan-Dir($dir) {
         default { Chk "could not scan $dir ($detail) - run: checkrepo `"$dir`"" }
     }
 }
+# Python 3.8+ (the scan helpers need it); found once, before anything that uses it
+$py = $null
+foreach ($c in 'py', 'python', 'python3') {
+    $cmd = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { continue }
+    $a = @(); if ($c -eq 'py') { $a = @('-3') }
+    Invoke-Native { & $cmd.Source @a -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>$null | Out-Null }
+    if ($LASTEXITCODE -eq 0) { $py = @{ Exe = $cmd.Source; Args = $a }; break }
+}
+$script:feedOk = 'null'
 Add-Line "Ardvane daily check - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"; Add-Line ''
 
 # 1. known malware locations
@@ -77,16 +87,10 @@ Add-Line '5. Projects (checkrepo)'
 $feedOn = $true
 try { $stF = Get-Content "$Dest\settings.json" -Raw -ErrorAction Stop | ConvertFrom-Json; if ($stF.feed_updates -eq $false) { $feedOn = $false } } catch { }
 if ($py -and $feedOn -and (Test-Path "$Dest\feed.py")) {
-    $feedLine = Invoke-Native { & $py.Exe @($py.Args) "$Dest\feed.py" update 2>&1 } | Select-Object -First 1
+    $feedOut = @(Invoke-Native { & $py.Exe @($py.Args) "$Dest\feed.py" update 2>&1 })
+    $script:feedOk = if ($LASTEXITCODE -eq 0) { 'true' } else { 'false' }
+    $feedLine = $feedOut | Select-Object -First 1
     if ($feedLine) { Add-Line "  $feedLine" }
-}
-$py = $null
-foreach ($c in 'py', 'python', 'python3') {
-    $cmd = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cmd) { continue }
-    $a = @(); if ($c -eq 'py') { $a = @('-3') }
-    Invoke-Native { & $cmd.Source @a -c 'import sys' 2>$null | Out-Null }
-    if ($LASTEXITCODE -eq 0) { $py = @{ Exe = $cmd.Source; Args = $a }; break }
 }
 if ($py -and (Test-Path "$Dest\checkrepo.py")) {
     if (Test-Path "$Dest\projects.txt") {
@@ -187,9 +191,23 @@ if ($py -and ($fixMode -eq 'auto' -or $fixMode -eq 'all') -and (Test-Path "$Dest
 if ($script:danger -gt 0) { $verdict = "ACTION NEEDED - $($script:danger) serious finding(s). Don't open affected projects; see docs\after-a-scan\if-danger-found.md" }
 elseif ($script:warn -gt 0) { $verdict = "Clean, $($script:warn) item(s) worth a look" }
 else { $verdict = 'ALL CLEAN - no signs of malware, protections intact' }
+# what this Windows check does NOT look at, and how old the detection list is (never silent about gaps)
+$age = $null
+if ($py -and (Test-Path "$Dest\feed.py")) { $age = [string](Invoke-Native { & $py.Exe @($py.Args) "$Dest\feed.py" status 2>$null } | Select-Object -First 1) }
+if (-not $age -or $age -notlike 'Detection list:*') { $age = 'Detection list: age unknown' }
+Add-Line ''
+Add-Line "Coverage: not checked on Windows yet: AI-agent settings, editor extensions, code runners, git-config persistence, plain-text secrets, machine-wide startup keys (HKLM Run), services and WMI. $age."
 $lines.Insert(0, "VERDICT: $verdict`n")
 [IO.File]::WriteAllLines($Report, $lines, (New-Object System.Text.UTF8Encoding $false))
 $lines | ForEach-Object { Write-Host $_ }
+# a small status file for the dashboard: when the last check ran and whether its parts worked (written atomically; the
+# folder is private to this user). hostcheck_ok means the built-in checks ran: Windows has no separate helper yet.
+try {
+    $sv = if ($script:danger -gt 0) { 'danger' } elseif ($script:warn -gt 0) { 'warn' } else { 'clean' }
+    $json = '{"time": ' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + ', "verdict": "' + $sv + '", "hostcheck_ok": true, "feed_ok": ' + $script:feedOk + '}'
+    [IO.File]::WriteAllText("$Dest\daily-status.json.tmp", $json + "`n", (New-Object System.Text.UTF8Encoding $false))
+    Move-Item -Force "$Dest\daily-status.json.tmp" "$Dest\daily-status.json"
+} catch { }
 if (-not $env:CHECKREPO_NO_NOTIFY) {
     try {
         Add-Type -AssemblyName System.Windows.Forms

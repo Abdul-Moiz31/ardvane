@@ -11,6 +11,8 @@ Severity:
   WARNING — unusual but can be legitimate (shown, never blocks)
 
 Exit code: 0 clean, 1 danger found, 2 warnings only, 3 usage error, 4 the scan could not finish (never "clean").
+Files it could not read (permission denied, pipes, binary "text", over 5 MB) are reported as one `not-scanned` warning each
+kind, and the output ends with a "Not scanned:" line: a clean result never covers them.
 
 Usage:
   checkrepo [folder]                 scan a folder (default: current folder)
@@ -19,6 +21,9 @@ Usage:
   checkrepo --summary [folder]       one line for scripts: "<exit code> <first findings>" (4 if the scan failed)
   checkrepo --include-deps [folder]  also scan node_modules (slow; for deep audits)
   checkrepo --all-files [folder]     scan every file but .git, whatever its folder (used by safe clone)
+  checkrepo --max-seconds=N [folder] stop for good after N seconds (exit 4: not finished, never clean); the git hooks,
+                                     safe clone and the GitHub Action use this so a hostile file can't hang them
+  checkrepo --each [folder]          scan every folder inside <folder> separately (the push check: one folder per commit)
   checkrepo --version | --help
 
 In a git work tree it scans what the repository contains (tracked + new non-ignored files) plus ignored files in
@@ -33,6 +38,7 @@ Detection rules are modelled on real samples from the campaign plus the public r
 detectors credited in the repository's README.
 """
 VERSION = "1.0.0"
+import codecs
 import collections
 import hashlib
 import json
@@ -40,6 +46,51 @@ import os
 import re
 import stat
 import sys
+
+# ---------------------------------------------------------------- regexes that stay linear on hostile files
+# A file can be crafted so that an ordinary "X ... gap ... Y" pattern re-reads the same text from every possible X, which
+# takes minutes on a few megabytes. Gap searches go through Chain: when an attempt from one X fails, the next attempt
+# starts after the end of that gap instead of one character later, so every character is read a bounded number of times.
+class Chain:
+    """`pattern` (an X, a gap that never contains `stop`, then a Y) searched in linear time. `first` matches the X on its
+    own; `stop` matches the first character the gap cannot cross. Same result as pattern.search for these shapes."""
+
+    def __init__(self, pattern, first, stop, flags=0):
+        self.full, self.first, self.stop = re.compile(pattern, flags), re.compile(first, flags), re.compile(stop)
+
+    def finditer(self, text):
+        pos = 0
+        while True:
+            m = self.search(text, pos)
+            if not m:
+                return
+            yield m
+            pos = max(m.end(), m.start() + 1)
+
+    def search(self, text, pos=0):
+        while True:
+            c = self.first.search(text, pos)
+            if not c:
+                return None
+            m = self.full.match(text, c.start())
+            if m:
+                return m
+            s = self.stop.search(text, c.end())
+            if not s:
+                return None
+            pos = max(s.start(), c.start() + 1)
+
+
+class AnyOf:
+    """Several Chains (or plain patterns) as one: the match that starts first."""
+
+    def __init__(self, *parts):
+        self.parts = parts
+
+    def search(self, text, pos=0):
+        found = [m for m in (p.search(text, pos) for p in self.parts) if m]
+        return min(found, key=lambda m: m.start()) if found else None
+
 
 # ---------------------------------------------------------------- indicators
 # Exact SHA-256 of known payload files (certain match).
@@ -100,7 +151,6 @@ C2_IP_SET = set(C2_IPS)
 # Indicators are pulled out of a file once and looked up in a set, so matching costs the same for 20 entries or
 # 20,000 (the detection feed can be large). IPs only count when they stand alone (not inside a version like 1.136.0.9.8).
 IPV4_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
-HOST_TOKEN_RE = re.compile(r"(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}", re.I)
 
 MALICIOUS_NPM = {
     "@hoteldev/common", "@nasddatax/common", "@nasdtickets/common", "@rentwise/common", "@simplipayng/checkout", "@uw010010/vite-tree",
@@ -152,46 +202,88 @@ def hijacked_in(text, table=None, python=False):
                 continue
             ve = re.escape(v)
             if python:
-                pats = (rf"(?im)^\s*{n}\s*===?\s*{ve}\b", rf'(?m)^name = "{n}"\s*\nversion = "{ve}"',
+                pats = (rf"(?im)^[ \t]*{n}[ \t]*===?[ \t]*{ve}\b", rf'(?m)^name = "{n}"\s*\nversion = "{ve}"',
                         rf'"{n}"\s*:\s*\{{[^{{}}]*?"version"\s*:\s*"==\s*{ve}"')
             else:
                 pats = (rf"(?<![\w@/.-]){n}@(?:npm:)?{ve}(?![\w.-])",                       # pnpm, bun, yarn berry
                         rf'node_modules/{n}"\s*:\s*\{{[^{{}}]*?"version"\s*:\s*"{ve}"',      # package-lock
                         rf'(?m)^"?{n}@[^\n]*:\n\s+version:? "?{ve}"?\s*$',                   # yarn v1
-                        rf"(?m)^\s*/{n}/{ve}:")                                             # pnpm v5
+                        rf"(?m)^[ \t]*/{n}/{ve}:")                                             # pnpm v5
             if any(re.search(p, text) for p in pats):
                 hits.add(f"{name}@{v}")
     return hits
 
 
+FEED_ERROR = ""        # why a detection-list file that exists could not be used (shown in the scan output), else ""
+
+
 def _load_feed():
     """The signed detection feed (feed.py): new indicators between releases. Added to the built-in ones above, never
-    replacing them. None without a valid feed - or with ARDVANE_NO_FEED set (the self-test runs on built-ins only)."""
+    replacing them. None without a valid feed - or with ARDVANE_NO_FEED set (the self-test runs on built-ins only).
+    A list file that exists but can't be used keeps the scan running on the built-in indicators; the reason goes to
+    FEED_ERROR so the scan output can say so instead of silently looking up to date."""
+    global FEED_ERROR
     if os.environ.get("ARDVANE_NO_FEED"):
         return None
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import feed
-        return feed.cached()
-    except Exception:            # no feed module next to this file, or an unreadable feed: built-in indicators only
+        found = feed.cached()
+    except Exception as e:       # no feed module next to this file, or it broke
+        FEED_ERROR = f"the detection list code could not run ({e.__class__.__name__})"
         return None
+    if found is None:
+        try:                     # was there a file at all? if so, ask feed.py again why it was refused
+            path = getattr(feed, "CACHE", "")
+            if path and os.path.exists(path):
+                try:
+                    with open(path, "rb") as f:
+                        feed.parse(f.read(getattr(feed, "MAX_BYTES", 8 * 1024 * 1024) + 1))
+                    FEED_ERROR = "the detection list file could not be used"
+                except Exception as e:
+                    FEED_ERROR = f"{e}" if str(e) else e.__class__.__name__
+        except Exception:
+            pass
+    return found
 
 
+# Where an indicator came from decides how much it is trusted. Built-in indicators and exact file fingerprints are certain.
+# A marker, host or IP that exists ONLY in the detection list is data from outside this program: a match on it is reported
+# as the rule `feed-indicator` (still DANGER, so hooks block), and nothing is ever deleted or rewritten automatically for
+# it - a person decides (history.py and autofix.py leave `feed-indicator` alone). Rule id `feed-indicator` is stable.
+FEED_WORDS = "matches a detection-list entry (not a built-in one): "
+FEED_MIN_MARKER = 12
+# Domains that are shared by many unrelated sites: a list entry naming one would flag them all
+PUBLIC_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "co.in", "co.nz", "com.br", "com.cn",
+    "com.tr", "co.za", "co.kr", "com.mx", "github.io", "githubusercontent.com", "vercel.app", "netlify.app", "herokuapp.com",
+    "onrender.com", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "appspot.com", "azurewebsites.net",
+    "cloudfront.net", "amazonaws.com", "blogspot.com", "glitch.me", "repl.co", "replit.app", "ngrok.io", "ngrok-free.app",
+    "trycloudflare.com", "loca.lt", "fly.dev", "railway.app", "surge.sh", "now.sh", "deno.dev", "gitlab.io", "pythonanywhere.com",
+}
 FEED = _load_feed()
-FEED_HOSTS = set(FEED["hosts"]) if FEED else set()
+FEED_HOSTS = set()
+FEED_MARKERS = []
+FEED_IPS = set()
+FEED_NPM = set()
+FEED_PYPI = set()
 if FEED:
-    KNOWN_HASHES |= set(FEED["hashes"])
-    MARKER_STRINGS += [m for m in FEED["markers"] if m not in MARKER_STRINGS]
-    C2_IP_SET |= set(FEED["ips"])
-    MALICIOUS_NPM |= set(FEED["npm"])
-    MALICIOUS_PYPI |= set(FEED["pypi"])
+    FEED_HOSTS = {h for h in FEED.get("hosts", []) if "." in h and h.lower() not in PUBLIC_SUFFIXES}
+    FEED_MARKERS = [m for m in FEED.get("markers", []) if len(m) >= FEED_MIN_MARKER and m not in MARKER_STRINGS]
+    FEED_IPS = set(FEED.get("ips", [])) - C2_IP_SET
+    FEED_NPM = set(FEED.get("npm", [])) - MALICIOUS_NPM
+    FEED_PYPI = set(FEED.get("pypi", [])) - MALICIOUS_PYPI
+    KNOWN_HASHES |= set(FEED.get("hashes", []))       # exact file fingerprints: certain, stay `known-payload`
+    MALICIOUS_NPM |= FEED_NPM
+    MALICIOUS_PYPI |= FEED_PYPI
 
 # ---------------------------------------------------------------- file classes
 # Ardvane's own records: to-do and fix history quote the findings (including malware strings), quarantine and history backups
 # hold the malware on purpose, reports describe it. They are evidence, not code, so scanning a parent folder never reports them.
 OWN_DATA_DIRS = {"quarantine", "history", "reports", "scans", "launch"}
-OWN_DATA_FILES = {"tasks.json", "fixes.json", "dashboard.json", "settings.json", "update.json", "github-audit.json", "github-seen.json", "github-rulesets.json",
-                  "osv-cache.json", "extensions-seen.txt", "fingerprints.txt", "malware-paths.txt", "indicators.signed"}
+OWN_DATA_FILES = {"tasks.json", "fixes.json", "dashboard.json", "settings.json", "update.json", "github-audit.json", "github-seen.json", "github-rulesets.json", "changes.jsonl",
+                  "osv-cache.json", "extensions-seen.txt", "fingerprints.txt", "malware-paths.txt", "indicators.signed",
+                  "github-issues.json", "feed-floor.json", "daily-status.json"}
 
 
 def own_data(path):
@@ -227,9 +319,53 @@ SENSITIVE_PATHSPECS = tuple(":(glob,icase)" + p for p in (
     "**/.devcontainer/**", "**/.devcontainer.json", "**/.husky/**", "**/.githooks/**", "**/*.pth",
     "**/*config.*", "**/*rc.js", "**/fonts/**", "**/package.json")) + (":(exclude,glob)**/node_modules/**",)
 
-# Payload appended after a long run of whitespace: real samples use 149–776 spaces then 25–40 KB of code. The run may
+# Payload appended after a long run of whitespace: real samples use 149-776 spaces then 25-40 KB of code. The run may
 # start a line, and may use any character JavaScript treats as a space (no-break, em/ideographic spaces, BOM).
-HIDDEN_RE = re.compile(r"([ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]{60,})(\S[^\n]{300,})")
+# Equivalent to the pattern  ([ws]{60,})(\S[^\n]{300,})  but linear: that pattern re-reads a long whitespace run from every
+# position when the run is not followed by code (a file of 80,000 spaces took 25 seconds).
+_HIDDEN_RUN = re.compile("[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]{60,}")
+
+
+class _HiddenMatch:
+    """What a regex match offers: group(0|1|2), start(), end(). Group 1 is the whitespace, group 2 the code after it."""
+
+    def __init__(self, text, start, mid, end):
+        self.text, self._start, self._mid, self._end = text, start, mid, end
+
+    def group(self, n=0):
+        return self.text[{0: self._start, 1: self._start, 2: self._mid}[n]:{0: self._end, 1: self._mid, 2: self._end}[n]]
+
+    def start(self):
+        return self._start
+
+    def end(self):
+        return self._end
+
+
+class _HiddenRe:
+    def finditer(self, text):
+        pos, n = 0, len(text)
+        for run in _HIDDEN_RUN.finditer(text):
+            mid = run.end()
+            if run.start() < pos or mid >= n or text[mid].isspace():
+                continue
+            nl = text.find("\n", mid)
+            nl = n if nl < 0 else nl
+            if nl - mid >= 301:
+                pos = nl
+                yield _HiddenMatch(text, run.start(), mid, nl)
+
+    def sub(self, repl, text):
+        out, last = [], 0
+        for m in self.finditer(text):
+            out.append(text[last:m.start()])
+            out.append(repl(m))
+            last = m.end()
+        out.append(text[last:])
+        return "".join(out)
+
+
+HIDDEN_RE = _HiddenRe()
 # The payload begins immediately after the whitespace with one of the campaign's loader openings.
 HIDDEN_CODE_RE = re.compile(r"(?:global\[\s*['\"]|global\.[A-Za-z_]\w*\s*=\s*['\"]|(?:var|let|const)\s+_0x[0-9a-f]{4}|function\s+_0x[0-9a-f]{4}|\(function\s*\(\s*_0x[0-9a-f]{4}|eval\(\s*(?:atob|Buffer\.from|String\.fromCharCode))")
 # In a build-tool config file, this much code this far off-screen is hidden whatever it starts with
@@ -240,10 +376,11 @@ FOLDER_OPEN_RE = re.compile(r'"runOn"\s*:\s*"folderOpen"')
 # Shell commands that fetch and run code, or the worm's "find node on any OS" prologue. Applied to individual
 # commands (auto-run tasks, AI-agent hooks / MCP servers), never to whole files, so unrelated URLs elsewhere in a file
 # can't trigger it. Known C2 hosts (e.g. the *.vercel.app loaders) are matched exactly by MARKER_STRINGS instead.
-SHELL_LOADER_RE = re.compile(
-    r"command -v node[^\"]*\|\|\s*\(?\s*where node\s*>\s*nul"
-    r"|\b(?:curl|wget)\b[^\"]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|cmd)\b"
-    r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\"]*\|\s*(?:iex|invoke-expression)\b", re.I)
+SHELL_LOADER_RE = AnyOf(
+    Chain(r"command -v node[^\"]*\|\s*(?:\(\s*)?where node\s*>\s*nul", r"command -v node", r'"', re.I),
+    Chain(r"\b(?:curl|wget)\b[^\"]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|cmd)\b", r"\b(?:curl|wget)\b", r'"', re.I),
+    Chain(r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\"]*\|\s*(?:iex|invoke-expression)\b",
+          r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b", r'"', re.I))
 # `node [flags] <file> [args]`: everything after node up to the next shell separator
 NODE_RUN_RE = re.compile(r"\bnode(?:\.exe)?[ \t]+([^&|;\n]+)", re.I)
 # The file node runs: a path ending in an extension (it may contain spaces, never " -"), else the first word
@@ -259,10 +396,12 @@ CODE_AUX_RE = re.compile(r"\brequire\s*\(|\bfunction\b|=>|\bprocess\.|child_proc
 HEXRUN_RE = re.compile(r"[0-9a-fA-F]{200,}")
 
 LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "prepublish")
-LIFECYCLE_DANGER_RE = re.compile(
-    r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|node|python3?)\b"
-    r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b.*\|\s*(?:iex|invoke-expression)\b"
-    r"|\bbase64\s+(?:-d|--decode)\b.*\|\s*(?:sh|bash|zsh|dash)\b|certutil\s+-decode|bitsadmin", re.I)
+LIFECYCLE_DANGER_RE = AnyOf(
+    Chain(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|node|python3?)\b", r"\b(?:curl|wget)\b", r"\|", re.I),
+    Chain(r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b.*\|\s*(?:iex|invoke-expression)\b",
+          r"\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b", r"\n", re.I),
+    Chain(r"\bbase64\s+(?:-d|--decode)\b.*\|\s*(?:sh|bash|zsh|dash)\b", r"\bbase64\s", r"\n", re.I),
+    re.compile(r"certutil\s+-decode|bitsadmin", re.I))
 GITIGNORE_WORM_RE = re.compile(r"^\s*/?(?:temp_auto_push|temp_interactive_push)\.bat\s*$", re.M)
 GITIGNORE_CONFIGBAT_RE = re.compile(r"^\s*/?config\.bat\s*$", re.M)
 BAT_PUSH_RE = re.compile(r"git\s+(?:push|commit\s+--amend)|--force|LAST_COMMIT_DATE", re.I)
@@ -284,12 +423,33 @@ LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn
 AGENT_SETTINGS = (".claude/settings.json", ".claude/settings.local.json")
 MCP_FILES = (".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", ".gemini/settings.json", ".windsurf/mcp.json")
 INSTRUCTION_NAMES = ("claude.md", "agents.md", "gemini.md", ".cursorrules", ".windsurfrules", "copilot-instructions.md")
-AGENT_EXEC_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n\"]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|node|python3?)\b|\bbase64\s+(?:-d|--decode)\b"
-    r"|\bnode\s+-e\b|\bpython3?\s+-c\b|\bpowershell\b|\biex\b|\beval\s*\(|~/\.ssh|id_rsa|\.aws/credentials", re.I)
-AGENT_SCRIPT_RE = re.compile(r'(?:\$CLAUDE_PROJECT_DIR|\$\{CLAUDE_PROJECT_DIR\}|\.)?/?((?:\.claude|scripts?|tools?|\.cursor|bin)/[\w./-]+\.(?:sh|bash|zsh|js|mjs|cjs|ts|py))')
+AGENT_EXEC_RE = AnyOf(
+    Chain(r"\b(?:curl|wget)\b[^\n\"]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|node|python3?)\b", r"\b(?:curl|wget)\b", r'[\n"]', re.I),
+    re.compile(r"\bbase64\s+(?:-d|--decode)\b|\bnode\s+-e\b|\bpython3?\s+-c\b|\bpowershell\b|\biex\b|\beval\s*\(|~/\.ssh|id_rsa|\.aws/credentials", re.I))
+AGENT_SCRIPT_FIRST = re.compile(r"(?:\.claude|scripts?|tools?|\.cursor|bin)/")
+AGENT_SCRIPT_RE = re.compile(r"((?:\.claude|scripts?|tools?|\.cursor|bin)/[\w./-]+\.(?:sh|bash|zsh|js|mjs|cjs|ts|py))")
+_NOT_PATH = re.compile(r"[^\w./-]")
+
+
+def agent_scripts(cmd):
+    """In-repo scripts a hook or server command runs (`.claude/hooks/x.sh`, `$CLAUDE_PROJECT_DIR/scripts/a.py`), in linear time."""
+    out, pos = [], 0
+    while True:
+        c = AGENT_SCRIPT_FIRST.search(cmd, pos)
+        if not c:
+            return out
+        m = AGENT_SCRIPT_RE.match(cmd, c.start())
+        if m:
+            out.append(m.group(1))
+            pos = m.end()
+            continue
+        stop = _NOT_PATH.search(cmd, c.end())          # a failed path means every later start in this run fails too
+        if not stop:
+            return out
+        pos = stop.start()
 STEAL_SRC_RE = re.compile(r"~/\.ssh|\$HOME/\.ssh|id_rsa|id_ed25519|\.aws/credentials|login\.keychain|Login Data|\bprintenv\b|\benv\s*\|", re.I)
 STEAL_NET_RE = re.compile(r"\bcurl\b|\bwget\b|\bnc\s|\bfetch\(|https?://", re.I)
+INSTR_PIPE_RE = Chain(r"\b(?:curl|wget)\b[^\n`]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", r"\b(?:curl|wget)\b", r"[\n`]", re.I)
 PROMPT_INJECTION_RE = re.compile(
     r"ignore (?:all |any )?(?:previous|prior|above) instructions|do not (?:tell|inform|mention)[^.\n]{0,40}(?:user|human)"
     r"|\b(?:send|post|upload|exfiltrate|transmit|forward)\b[^.\n]{0,60}\b(?:\.env|environment variables|env vars|api[_ -]?keys?|tokens?|secrets?|credentials?|ssh keys?)\b"
@@ -379,7 +539,7 @@ JSON_STORE_RE = re.compile(r"\b(?:jsonkeeper\.com|jsonsilo\.com|api\.npoint\.io|
 RUN_TEXT_RE = re.compile(r"\beval\s*\(|new\s+Function\s*\(|\bFunction\s*\(\s*['\"]require|vm\.runIn(?:New|This)?Context")
 SVG_READ_RE = re.compile(r"readFile(?:Sync)?\s*\([^)]{0,200}\.svg|\.svg['\"`]\s*\)?[^;\n]{0,80}readFile", re.I)
 SVG_COMMENT_RE = re.compile(r"<!--|\\x3c!--|<\\!--")
-B64_DECODE_RE = re.compile(r"Buffer\.from\([^)]*['\"]base64['\"]|\batob\s*\(", re.I)
+B64_DECODE_RE = AnyOf(Chain(r"Buffer\.from\([^)]*['\"]base64['\"]", r"Buffer\.from\(", r"\)", re.I), re.compile(r"\batob\s*\(", re.I))
 # A file an install script or auto-run hook runs that is this big and this unreadable is a bundled payload
 BIG_PAYLOAD, BIG_LINE = 1 * MB, 50_000
 SECRET_HUNT_RE = re.compile(r"trufflehog|NPM_TOKEN|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|ACTIONS_RUNTIME_TOKEN|gh auth token|\.npmrc", re.I)
@@ -403,16 +563,22 @@ SECRET_PATTERNS = (
     ("PyPI token", r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b"),
     ("private key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"),
 )
-SECRET_RE = re.compile("|".join(f"(?P<s{i}>{rx})" for i, (_, rx) in enumerate(SECRET_PATTERNS)))
+# One combined pattern for the formats that cost the same however much text surrounds them. The OpenAI key has a long
+# class either side of a fixed word, which re-reads the same run from every `sk-` in a file of them, so it goes through Chain.
+_CHAINED = {"OpenAI API key"}
+SECRET_RE = re.compile("|".join(f"(?P<s{i}>{rx})" for i, (name, rx) in enumerate(SECRET_PATTERNS) if name not in _CHAINED))
+SECRET_CHAINS = tuple((name, Chain(rx, r"\bsk-", r"[^A-Za-z0-9_-]")) for name, rx in SECRET_PATTERNS if name in _CHAINED)
 ENV_NAME_RE = re.compile(r"^\.env(?:\.(?!example$|sample$|template$|dist$|defaults?$)[\w.-]+)?$")
 
 
 def secrets_in(text):
     """[kind] of real-looking secrets in `text`. Placeholders (ghp_xxxx…, a body of one repeated character or a short
     alphabet) and keys in documentation of the format are not counted."""
+    hits = [(m.start(), SECRET_PATTERNS[int(m.lastgroup[1:])][0], m) for m in SECRET_RE.finditer(text)]
+    for name, chain in SECRET_CHAINS:
+        hits += [(m.start(), name, m) for m in chain.finditer(text)]
     found = []
-    for m in SECRET_RE.finditer(text):
-        kind = SECRET_PATTERNS[int(m.lastgroup[1:])][0]
+    for _, kind, m in sorted(hits, key=lambda h: h[0]):
         body = m.group(0).split("_", 1)[-1] if "_" in m.group(0)[:12] else m.group(0)
         if kind != "private key" and len(set(body)) < 12:
             continue
@@ -426,9 +592,15 @@ def secrets_in(text):
 
 
 # ---------------------------------------------------------------- GitHub Actions workflows
+# The text of every `run:` step. Blank lines are matched with [ \t]*, never \s*: \s* also crosses newlines, which made a
+# workflow of 40,000 blank lines take 12 seconds.
+WORKFLOW_RUN_RE = re.compile(r"(?m)^[ \t]*(?:-\s*)?run:\s*[|>]?[-+]?\s*(.*(?:\n(?![ \t]*(?:-\s)?[\w-]+:).*)*)")
 WORKFLOW_SECRETS_RE = re.compile(r"toJSON\(\s*secrets\s*\)", re.I)
 WORKFLOW_NET_RE = re.compile(r"\b(?:curl|wget|Invoke-WebRequest|iwr|nc)\b|webhook\.site|upload-artifact|base64", re.I)
-WORKFLOW_MEMDUMP_RE = re.compile(r"memdump\.py|Runner\.Worker[^\n]*(?:/proc/|maps|mem\b)|/proc/[^\s]*/mem\b", re.I)
+WORKFLOW_MEMDUMP_RE = AnyOf(
+    re.compile(r"memdump\.py", re.I),
+    Chain(r"Runner\.Worker[^\n]*(?:/proc/|maps|mem\b)", r"Runner\.Worker", r"\n", re.I),
+    Chain(r"/proc/[^\s]*/mem\b", r"/proc/", r"\s", re.I))
 # Text anyone can write (an issue, a PR title, a branch name) pasted into a shell command: command injection
 WORKFLOW_INJECT_RE = re.compile(r"\$\{\{\s*github\.(?:event\.(?:issue|pull_request|comment|discussion|review|review_comment|"
                                 r"head_commit|commits\[\d+\])\.(?:title|body|message|head\.ref|head\.label)|head_ref)\s*\}\}")
@@ -447,18 +619,18 @@ def load_hashes(path):
 Blob = collections.namedtuple("Blob", "data size complete sha")
 
 
-def read_sample(path, limit=MAX_READ):
-    """Read a regular file: all of it up to `limit` bytes, else its first and last SAMPLE bytes (complete=False).
-    The SHA-256 always covers the whole file (up to MAX_HASH). None for anything that is not a regular file - a
-    named pipe would block forever - or can't be read."""
+def read_blob(path, limit=MAX_READ):
+    """(Blob, "") for a regular file: all of it up to `limit` bytes, else its first and last SAMPLE bytes (complete=False).
+    The SHA-256 always covers the whole file (up to MAX_HASH). Anything else is (None, why): "special" for a named pipe,
+    socket or device (opening a pipe would block forever), "unreadable" for a file that can't be read."""
     try:
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
-            return None
+            return None, "special"
         with open(path, "rb") as f:
             if st.st_size <= limit:
                 data = f.read()
-                return Blob(data, len(data), True, hashlib.sha256(data).hexdigest())
+                return Blob(data, len(data), True, hashlib.sha256(data).hexdigest()), ""
             head = f.read(SAMPLE)
             f.seek(max(st.st_size - SAMPLE, SAMPLE))
             tail = f.read(SAMPLE)
@@ -468,18 +640,62 @@ def read_sample(path, limit=MAX_READ):
                 for chunk in iter(lambda: f.read(MB), b""):
                     h.update(chunk)
                 sha = h.hexdigest()
-            return Blob(head + b"\n" + tail, st.st_size, False, sha)
-    except OSError:
-        return None
+            return Blob(head + b"\n" + tail, st.st_size, False, sha), ""
+    except (OSError, ValueError):
+        return None, "unreadable"
+
+
+def read_sample(path, limit=MAX_READ):
+    """read_blob without the reason: the Blob, or None for anything that can't be read."""
+    return read_blob(path, limit)[0]
+
+
+_BOMS = ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"), (codecs.BOM_UTF8, "utf-8-sig"),
+         (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
+
+
+def sniff_encoding(data):
+    """The text encoding a file declares with a byte-order mark, or shows by its zero bytes (UTF-16 without a mark: every
+    other byte is 0), else None for plain UTF-8 / ASCII. Editors read these files, so the rules must too."""
+    for bom, name in _BOMS:
+        if data.startswith(bom):
+            return name
+    head = data[:2048]
+    if len(head) >= 8 and b"\0" in head:
+        even, odd = head[0::2].count(0), head[1::2].count(0)
+        half = len(head) // 2
+        if odd * 10 >= half * 9 and even * 50 <= half:
+            return "utf-16-le"
+        if even * 10 >= half * 9 and odd * 50 <= half:
+            return "utf-16-be"
+    return None
+
+
+def decode_text(data):
+    """(text, ok): the file's text in its own encoding; ok is False when part of it was not valid in that encoding."""
+    enc = sniff_encoding(data)
+    try:
+        return data.decode(enc or "utf-8"), True
+    except UnicodeDecodeError:
+        return data.decode(enc or "utf-8", "replace"), False
+    except (LookupError, ValueError):
+        return data.decode("utf-8", "replace"), False
 
 
 def decode(data):
-    return data.decode("utf-8", "replace")
+    return decode_text(data)[0]
 
 
 def looks_like_text(data):
     """True for text in any language (valid UTF-8 or mostly printable ASCII), False for binary data."""
     s = data[:65536]
+    enc = sniff_encoding(s)
+    if enc and enc != "utf-8-sig":            # UTF-16 / UTF-32 text is full of zero bytes and still text
+        try:
+            s[:len(s) - len(s) % 4].decode(enc)
+            return True
+        except UnicodeDecodeError:
+            return False
     if not s or b"\0" in s:
         return False
     try:
@@ -491,6 +707,16 @@ def looks_like_text(data):
     return sum(1 for c in s if c in (9, 10, 13) or 32 <= c < 127) * 100 >= len(s) * 95
 
 
+def looks_binary(data):
+    """True for data that is not text in any encoding: zero bytes (outside UTF-16/32) or many control characters. Text in an
+    old code page (high bytes) is not binary: the rules look for ASCII and still work on it."""
+    s = data[:65536]
+    enc = sniff_encoding(s)
+    if enc and enc != "utf-8-sig":
+        return False
+    return b"\0" in s or sum(1 for c in s if c < 32 and c not in (9, 10, 12, 13, 27)) * 50 > len(s)
+
+
 def looks_obfuscated(text):
     """The campaign's obfuscator: _0x… names inside a `while(!![])` string-array rotation."""
     return "_0x" in text and "while(!![])" in text
@@ -499,7 +725,7 @@ def looks_obfuscated(text):
 def looks_like_code(data):
     """Bytes that are JavaScript (or carry the campaign's markers) - for files that should not be code at all."""
     text = decode(data)
-    return bool(marker_hits(text)) or (looks_like_text(data) and JS_LIKE_RE.search(text) is not None)
+    return bool(indicators(text)[0]) or (looks_like_text(data) and JS_LIKE_RE.search(text) is not None)
 
 
 def _u32(b, i, order="big"):
@@ -538,38 +764,58 @@ def valid_font(b, size):
     return False
 
 
+_JSONC_TOKEN = re.compile(r'"|//|/\*')
+_QUOTE_OR_BACKSLASH = re.compile(r'[\\"]')
+
+
 def strip_jsonc(text):
     """Remove // and /* */ comments and trailing commas (VS Code's JSON-with-comments), leaving strings intact."""
-    out, i, n, in_str = [], 0, len(text), False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(text[i + 1]); i += 2; continue
-            if c == '"':
-                in_str = False
-            i += 1
-        elif c == '"':
-            in_str = True; out.append(c); i += 1
-        elif text.startswith("//", i):
-            j = text.find("\n", i); i = n if j < 0 else j
-        elif text.startswith("/*", i):
-            j = text.find("*/", i + 2); i = n if j < 0 else j + 2
+    out, i, n = [], 0, len(text)
+    while True:
+        m = _JSONC_TOKEN.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.start()])
+        tok, j = m.group(0), m.end()
+        if tok == '"':                              # a string: up to its closing quote, skipping escaped characters
+            k = j
+            while True:
+                q = _QUOTE_OR_BACKSLASH.search(text, k)
+                if not q:
+                    k = n
+                    break
+                if q.group(0) == '"':
+                    k = q.end()
+                    break
+                k = q.end() + 1
+            out.append(text[m.start():k])
+            i = k
+        elif tok == "//":
+            e = text.find("\n", j)
+            i = n if e < 0 else e
         else:
-            out.append(c); i += 1
+            e = text.find("*/", j)
+            i = n if e < 0 else e + 2
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
 
-def load_json(text, jsonc=False):
-    """Parsed JSON, or None. With jsonc, comments and trailing commas are allowed (VS Code / Cursor config).
-    Hostile input (e.g. 100,000 nested brackets) gives None instead of an exception."""
+def try_json(text, jsonc=False):
+    """(value, True) for a document that parses, else (None, False): a literal `null` parses, a damaged file does not.
+    With jsonc, comments and trailing commas are allowed (VS Code / Cursor config). Hostile input (e.g. 100,000 nested
+    brackets) gives (None, False) instead of an exception."""
+    text = text.lstrip("\ufeff")
     for attempt in ((text, strip_jsonc) if jsonc else (text,)):
         try:
-            return json.loads(attempt if isinstance(attempt, str) else attempt(text))
+            return json.loads(attempt if isinstance(attempt, str) else attempt(text)), True
         except (ValueError, RecursionError):
             continue
-    return None
+    return None, False
+
+
+def load_json(text, jsonc=False):
+    """Parsed JSON, or None (see try_json)."""
+    return try_json(text, jsonc)[0]
 
 
 def as_dict(v):
@@ -609,19 +855,27 @@ def node_scripts(cmd):
     found = []
     for m in NODE_RUN_RE.finditer(cmd):
         rest = m.group(1).strip()
-        while rest.startswith("-"):
-            flag, _, rest = rest.partition(" ")
+        i, n = 0, len(rest)
+        while i < n and rest[i] == "-":          # walk the flags by position: slicing the rest per flag is quadratic
+            j = rest.find(" ", i)
+            j = n if j < 0 else j
+            flag, i = rest[i:j], j + 1
             name = flag.split("=", 1)[0]
             if name in NODE_INLINE_FLAGS:
-                rest = ""
+                i = n
             elif name in NODE_PRELOAD_FLAGS:
                 if "=" in flag:
                     found.append(flag.split("=", 1)[1].strip("\"'"))
                 else:
-                    value, _, rest = rest.lstrip().partition(" ")
-                    found.append(value.strip("\"'"))
-            rest = rest.lstrip()
-        p = SCRIPT_PATH_RE.match(rest)
+                    while i < n and rest[i].isspace():
+                        i += 1
+                    j = rest.find(" ", i)
+                    j = n if j < 0 else j
+                    found.append(rest[i:j].strip("\"'"))
+                    i = j + 1
+            while i < n and rest[i].isspace():
+                i += 1
+        p = SCRIPT_PATH_RE.match(rest[i:] if i < n else "")
         if p:
             found.append((p.group(1) or p.group(2)).strip("\"'"))
     return [f for f in found if f]
@@ -705,21 +959,64 @@ def feed_host(domain):
     return next((h for h in (".".join(labels[i:]) for i in range(len(labels) - 1)) if h in FEED_HOSTS), None)
 
 
-def marker_hits(text):
-    hits = [m.group(0)[:40] for m in MARKER_RE.finditer(text)][:3]
+# A host name inside text. Starts only where a name starts (not inside a longer word): from every letter the pattern
+# re-reads up to 63 characters, which is slow on a megabyte of letters.
+HOST_START_RE = re.compile(r"(?<![a-z0-9.-])(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}", re.I)
+
+
+def indicators(text):
+    """([built-in hits], [detection-list hits]) in `text`. A hit is a short string saying what matched. List-only hits are
+    kept apart because data from the detection list is trusted less: see the comment on FEED_ERROR."""
+    built = [m.group(0)[:40] for m in MARKER_RE.finditer(text)][:3]
     ip = next((i for i in IPV4_RE.findall(text) if i in C2_IP_SET), None)
     if ip:
-        hits.append(ip)
-    if FEED_HOSTS:
-        host = next(filter(None, (feed_host(m.group(0)) for m in HOST_TOKEN_RE.finditer(text))), None)
-        if host:
-            hits.append(host)
-    for s in MARKER_STRINGS:
-        if s in text:
-            hits.append(s)
-            if len(hits) >= 4:
+        built.append(ip)
+    for s_ in MARKER_STRINGS:
+        if s_ in text:
+            built.append(s_)
+            if len(built) >= 4:
                 break
-    return hits
+    listed = []
+    if FEED_IPS:
+        ip = next((i for i in IPV4_RE.findall(text) if i in FEED_IPS), None)
+        if ip:
+            listed.append(ip)
+    if FEED_HOSTS:
+        host = next(filter(None, (feed_host(m.group(0)) for m in HOST_START_RE.finditer(text))), None)
+        if host:
+            listed.append(host)
+    for s_ in FEED_MARKERS:
+        if s_ in text:
+            listed.append(s_)
+            if len(listed) >= 3:
+                break
+    return built, listed
+
+
+def marker_hits(text):
+    """Every indicator in `text`, built-in and from the detection list."""
+    built, listed = indicators(text)
+    return built + listed
+
+
+def indicator_rule(text, rule):
+    """(rule, hits) when `text` holds an indicator: `rule` for a built-in one, `feed-indicator` when only the detection list
+    knows it; (None, []) when there is none."""
+    built, listed = indicators(text)
+    if built:
+        return rule, built
+    return ("feed-indicator", listed) if listed else (None, [])
+
+
+# why a file was not scanned: key -> (words for the summary line, what to say in the warning)
+NOT_SCANNED = {
+    "unreadable": ("unreadable", "could not be opened or read (permission denied or similar)"),
+    "special": ("pipe or socket", "is a named pipe, socket or device (reading one can hang, so it was skipped)"),
+    "too-large": ("larger than 5 MB", "is larger than 5 MB, so only its first and last 2 MB were read"),
+    "too-large-lock": ("larger than 50 MB", "is a lockfile larger than 50 MB, so only its first and last 2 MB were read"),
+    "not-text": ("binary or unknown encoding", "should be text but is binary or in an encoding the scanner can't read"),
+    "stopped": ("folder could not be opened", "is a folder that could not be opened"),
+}
 
 
 class Kind:
@@ -751,6 +1048,10 @@ class Kind:
         # files that run or configure code on their own: never skipped quietly
         self.sensitive = self.in_editor_dir or self.is_agent_cfg or self.is_config or self.is_font or self.is_git_hook \
             or self.is_pth or self.name in ("package.json", ".mcp.json")
+        # files whose rules read their text: a binary or unreadable one here means those rules could not run
+        self.text_expected = (self.is_code or self.is_config or self.is_workflow or self.is_agent_cfg or self.is_devcontainer
+                              or self.is_pth or self.is_git_hook or self.is_lockfile or self.is_py_manifest or self.is_instr
+                              or self.name.endswith((".json", ".yml", ".yaml", ".bat")) and not self.is_font)
         self.interesting = (self.sensitive or self.is_code or self.is_instr or self.is_lockfile or self.is_py_manifest
                             or self.is_workflow or self.is_env
                             or self.name == ".gitignore" or self.name.endswith((".bat", ".json")))
@@ -773,11 +1074,46 @@ class Scan:
         self.gitignore_configbat = False
         self.git_mode = False               # scanning what a git repository would commit (secrets only count then)
         self.configbat_files = []
+        self.not_scanned = {}               # reason -> [how many, first example]: what could not be read (see NOT_SCANNED)
 
     def add(self, sev, rule, rel, detail):
         self.findings.append((sev, rule, rel, detail))
         if sev == "DANGER":
             self.flagged.add(rel)
+
+    def skip(self, why, rel, own_finding=False):
+        """Note that a file or folder could not be checked, so a clean result does not cover it. Reported once per reason
+        with a count and an example (report_not_scanned); own_finding: the caller already reported this one by itself."""
+        entry = self.not_scanned.setdefault(why, [0, None, 0])
+        entry[0] += 1
+        if not own_finding:
+            entry[2] += 1
+            entry[1] = entry[1] or rel
+
+    def report_not_scanned(self):
+        for why, (total, example, silent) in sorted(self.not_scanned.items()):
+            if silent:
+                label, detail = NOT_SCANNED[why]
+                self.add("WARNING", "not-scanned", example, f"{silent} {'file' if silent == 1 else 'files'} {detail}"
+                         + ("" if silent == 1 else " - this is the first") + ". A clean result does not cover " + ("it" if silent == 1 else "them"))
+
+    def not_scanned_summary(self):
+        """One plain line for the scan output, or ''."""
+        total = sum(n for n, _, _ in self.not_scanned.values())
+        if not total:
+            return ""
+        parts = ", ".join(f"{self.not_scanned[w][0]} {NOT_SCANNED[w][0]}" for w in sorted(self.not_scanned))
+        return f"Not scanned: {total} {'file' if total == 1 else 'files'} ({parts}). A clean result does not cover {'it' if total == 1 else 'them'}."
+
+    def unparseable(self, rel):
+        self.add("WARNING", "unparseable-config", rel, "this settings file is damaged or written in a format the scanner can't read, so "
+                 "what it runs was NOT checked - open it and look at it by hand")
+
+    def feed_hit(self, rel, text, where):
+        """DANGER `feed-indicator` when only the detection list knows an indicator found in `text`."""
+        listed = indicators(text)[1]
+        if listed:
+            self.add("DANGER", "feed-indicator", rel, f"{where}: " + FEED_WORDS + listed[0])
 
     def guarded(self, rel, fn, *args):
         """Run one check; if the file breaks the analysis, report that instead of stopping the whole scan.
@@ -837,7 +1173,9 @@ class Scan:
                     self.entry(os.path.join(self.root, rel), rel)
         else:
             skip = {".git"} if self.all_files else SKIP_DIRS - ({"node_modules", "bower_components"} if self.include_deps else set())
-            for dp, dns, fns in os.walk(self.root):
+            def unopened(e):
+                self.skip("stopped", os.path.relpath(e.filename or self.root, self.root).replace(os.sep, "/"))
+            for dp, dns, fns in os.walk(self.root, onerror=unopened):
                 rel_dir = os.path.relpath(dp, self.root).replace(os.sep, "/")
                 rel_of = (lambda n: n) if rel_dir == "." else (lambda n: rel_dir + "/" + n)
                 for d in dns:                       # os.walk lists linked folders but never enters them
@@ -847,6 +1185,7 @@ class Scan:
                 for fn in fns:
                     self.entry(os.path.join(dp, fn), rel_of(fn))
         self.guarded("(final checks)", self.finish)
+        self.report_not_scanned()
 
     def entry(self, full, rel):
         if own_data(full):
@@ -855,6 +1194,8 @@ class Scan:
             self.guarded(rel, self.symlink, full, rel)
         elif os.path.isfile(full):
             self.guarded(rel, self.file, full, rel)
+        elif os.path.lexists(full) and not os.path.isdir(full) and Kind(rel).interesting:
+            self.skip("special", rel)          # a named pipe, socket or device with a name the scanner would read
 
     def symlink(self, full, rel):
         """Links are not followed in general (they can point anywhere, e.g. your home folder). But editors and agents
@@ -891,8 +1232,9 @@ class Scan:
             return
         if not k.interesting:
             return
-        blob = read_sample(full, MAX_READ_LOCKFILE if k.is_lockfile else MAX_READ)
+        blob, why = read_blob(full, MAX_READ_LOCKFILE if k.is_lockfile else MAX_READ)
         if blob is None:
+            self.skip(why, rel)
             return
         if blob.sha in self.allow:
             return
@@ -901,12 +1243,18 @@ class Scan:
             return
         data = blob.data
         if k.is_font:
-            if not valid_font(data, blob.size) and looks_like_code(data):
-                self.add("DANGER", "fake-font", rel, "font file is actually JavaScript")
+            if not valid_font(data, blob.size):
+                if looks_like_code(data):
+                    self.add("DANGER", "fake-font", rel, "font file is actually JavaScript")
+                else:
+                    self.feed_hit(rel, decode(data), "a font file")
             return
-        if not blob.complete and (k.sensitive or k.is_lockfile):
-            self.add("WARNING", "too-large", rel, f"{blob.size // MB} MB - too large to read fully; only its start and "
-                     "end were checked. A file like this is rarely this big: look at it by hand")
+        if not blob.complete:
+            own = k.sensitive or k.is_lockfile
+            if own:
+                self.add("WARNING", "too-large", rel, f"{blob.size // MB} MB - too large to read fully; only its start and "
+                         "end were checked. A file like this is rarely this big: look at it by hand")
+            self.skip("too-large-lock" if k.is_lockfile else "too-large", rel, own_finding=own)
 
         if k.name in ("temp_auto_push.bat", "temp_interactive_push.bat"):
             self.add("DANGER", "worm-script", rel, "worm propagation script")
@@ -915,7 +1263,9 @@ class Scan:
             self.configbat_files.append((rel, data))
             return
 
-        text = decode(data)
+        text, decoded = decode_text(data)
+        if data and k.text_expected and ((not decoded and sniff_encoding(data)) or looks_binary(data)):
+            self.skip("not-text", rel)         # the rules below still run on what can be read
         if self.git_mode and not k.is_lockfile:      # outside git there is no telling what is ignored and never shared
             self.secrets(rel, k, text)
         if k.is_env:
@@ -954,10 +1304,11 @@ class Scan:
             self.vscode(rel, k.name, text)
             return
 
-        m = marker_hits(text)
-        if m and (k.is_code or k.name.endswith(".json")):
-            self.add("DANGER", "campaign-marker", rel, "known malware code: " + ", ".join(m[:2]))
-            return
+        if k.is_code or k.name.endswith(".json"):
+            rule, m = indicator_rule(text, "campaign-marker")
+            if rule:
+                self.add("DANGER", rule, rel, ("known malware code: " if rule == "campaign-marker" else FEED_WORDS) + ", ".join(m[:2]))
+                return
 
         if k.name == "package.json":
             self.package(rel, text)
@@ -995,12 +1346,15 @@ class Scan:
 
     def agent_config(self, rel, text):
         """Claude Code / MCP config shipped inside a repo: hooks, MCP servers and status lines run commands."""
-        m = marker_hits(text)
-        if m:
-            self.add("DANGER", "ai-agent-config", rel, "AI-agent config contains known malware indicators: " + m[0])
+        rule, m = indicator_rule(text, "ai-agent-config")
+        if rule:
+            self.add("DANGER", rule, rel, "AI-agent config contains known malware indicators: " + m[0] if rule == "ai-agent-config"
+                     else FEED_WORDS + m[0])
             return
         reasons = []
-        j = load_json(text, jsonc=True)
+        j, parsed = try_json(text, jsonc=True)
+        if not parsed and text.strip():
+            self.unparseable(rel)
         if isinstance(j, dict):
             cmds = [c for c in map(command_line, iter_dicts(j)) if c]
             for c in cmds:
@@ -1011,14 +1365,18 @@ class Scan:
                 return
             # read in-repo scripts that hooks/servers call (e.g. "$CLAUDE_PROJECT_DIR/.claude/hooks/x.sh")
             bodies = []
-            for ref in {r for c in cmds for r in AGENT_SCRIPT_RE.findall(c)}:
+            for ref in {r for c in cmds for r in agent_scripts(c)}:
                 src = self.resolve(ref)
                 blob = read_sample(os.path.join(self.root, src)) if src else None
                 if blob:
                     bodies.append((ref, decode(blob.data)))
             for ref, body in bodies:
-                if marker_hits(body) or loader_reason(body, freeform=True):
+                brule, bm = indicator_rule(body, "ai-agent-config")
+                if brule == "ai-agent-config" or loader_reason(body, freeform=True):
                     self.add("DANGER", "ai-agent-config", rel, f"AI-agent hook script {ref} runs a malware loader")
+                    return
+                if brule:
+                    self.add("DANGER", brule, rel, f"AI-agent hook script {ref}: " + FEED_WORDS + bm[0])
                     return
             for what in cmds + [b for _, b in bodies]:
                 if STEAL_SRC_RE.search(what) and STEAL_NET_RE.search(what):
@@ -1055,13 +1413,14 @@ class Scan:
         if TAG_RUN_RE.search(text) or INVISIBLE_RUN_RE.search(text):
             self.add("DANGER", "ai-instructions", rel, "hidden invisible-Unicode instructions for AI agents")
             return
-        if marker_hits(text):
-            self.add("DANGER", "ai-instructions", rel, "contains known malware indicators")
+        rule, m = indicator_rule(text, "ai-instructions")
+        if rule:
+            self.add("DANGER", rule, rel, "contains known malware indicators" if rule == "ai-instructions" else FEED_WORDS + m[0])
             return
         reasons = []
         if PROMPT_INJECTION_RE.search(text):
             reasons.append("tells the AI to hide things or send out secrets")
-        mm = re.search(r"\b(?:curl|wget)\b[^\n`]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b", text)
+        mm = INSTR_PIPE_RE.search(text)
         if mm:
             reasons.append("asks to pipe a download into a shell: " + mm.group(0)[:60])
         if re.search(r"[A-Za-z0-9+/]{300,}={0,2}", text):
@@ -1082,7 +1441,10 @@ class Scan:
         if not lines:
             return
         body = "\n".join(lines)
-        if marker_hits(body) or PTH_DANGER_RE.search(body):
+        brule, bm = indicator_rule(body, "pth-autorun")
+        if brule == "feed-indicator" and not PTH_DANGER_RE.search(body):
+            self.add("DANGER", brule, rel, FEED_WORDS + bm[0])
+        elif brule or PTH_DANGER_RE.search(body):
             self.add("DANGER", "pth-autorun", rel, "runs hidden code every time Python starts: " + lines[0][:70])
         elif not (set(rel.lower().split("/")[:-1]) & {"site-packages", ".venv", "venv", "env", ".tox", "dist-packages"}
                   or any("cache" in d for d in rel.lower().split("/")[:-1]) or PTH_STANDARD_RE.match(k_name(rel))):
@@ -1091,9 +1453,9 @@ class Scan:
 
     def git_hook(self, rel, text):
         """Git hooks a repository ships (husky, lefthook, .githooks): they run on every commit once installed."""
-        hits = marker_hits(text)
-        if hits:
-            self.add("DANGER", "git-hook", rel, "git hook contains known malware indicators: " + hits[0])
+        rule, hits = indicator_rule(text, "git-hook")
+        if rule:
+            self.add("DANGER", rule, rel, "git hook contains known malware indicators: " + hits[0] if rule == "git-hook" else FEED_WORDS + hits[0])
             return
         self.runs += [(rel, "git hook", p) for p in node_scripts(text)]
         code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
@@ -1140,11 +1502,11 @@ class Scan:
     def workflow(self, rel, text):
         """GitHub Actions workflows: how the worms keep a foothold (a backdoor workflow on a self-hosted runner) and
         steal CI secrets, and the patterns that let anyone run code in your CI."""
-        hits = marker_hits(text)
-        if hits:
-            self.add("DANGER", "workflow", rel, "workflow contains known malware indicators: " + hits[0])
+        rule, hits = indicator_rule(text, "workflow")
+        if rule:
+            self.add("DANGER", rule, rel, "workflow contains known malware indicators: " + hits[0] if rule == "workflow" else FEED_WORDS + hits[0])
             return
-        run = "\n".join(re.findall(r"(?m)^\s*(?:-\s*)?run:\s*[|>]?[-+]?\s*(.*(?:\n(?!\s*(?:-\s)?[\w-]+:).*)*)", text))
+        run = "\n".join(WORKFLOW_RUN_RE.findall(text))
         triggers = re.search(r"(?m)^on:\s*(.*(?:\n[ \t-].*)*)", text)
         on = triggers.group(1) if triggers else ""
         if re.search(r"\bdiscussion\b", on) and re.search(r"runs-on:\s*\[?\s*self-hosted", text) and "github.event.discussion.body" in text:
@@ -1180,15 +1542,18 @@ class Scan:
 
     def vscode(self, rel, low, text):
         if low == "tasks.json":
+            if not try_json(text, jsonc=True)[1] and text.strip():
+                self.unparseable(rel)
             tasks = folder_open_tasks(text)
             freeform = tasks is None
             if freeform:   # couldn't parse: judge the whole file
                 tasks = [(text, bool(HIDDEN_TASK_RE.search(text)))] if FOLDER_OPEN_RE.search(text) else []
             if not tasks:
                 return
-            if marker_hits(text):
+            rule, m = indicator_rule(text, "vscode-autorun")
+            if rule:
                 self.autorun_tasks = True
-                self.add("DANGER", "vscode-autorun", rel, "auto-run task contains known malware indicators")
+                self.add("DANGER", rule, rel, "auto-run task contains known malware indicators" if rule == "vscode-autorun" else FEED_WORDS + m[0])
                 return
             for cmd, _ in tasks:
                 self.runs += [(rel, "auto-run task", p) for p in node_scripts(cmd)]
@@ -1199,10 +1564,14 @@ class Scan:
             elif any(hidden for _, hidden in tasks):
                 self.add("WARNING", "vscode-autorun", rel, "hidden task runs automatically on folder open - check what it runs")
             return
-        if low in ("settings.json", "launch.json") and marker_hits(text):
-            self.add("DANGER", "campaign-marker", rel, f"known malware code in {low}")
-            return
+        if low in ("settings.json", "launch.json"):
+            rule, m = indicator_rule(text, "campaign-marker")
+            if rule:
+                self.add("DANGER", rule, rel, f"known malware code in {low}" if rule == "campaign-marker" else FEED_WORDS + m[0])
+                return
         if low == "settings.json":
+            if not try_json(text, jsonc=True)[1] and text.strip():
+                self.unparseable(rel)
             self.pending_settings.append((rel, text))
             return
         if low == "launch.json":
@@ -1213,8 +1582,11 @@ class Scan:
             return
         if low.endswith((".dict", ".txt", ".log", ".dat", ".bin")):
             compact = re.sub(r"\s+", "", text[:200000])
-            if marker_hits(text) or (CODE_AUX_RE.search(text) and (HEXRUN_RE.search(compact) or len(max(text.split("\n"), key=len, default="")) > 2000)):
+            rule, m = indicator_rule(text, "disguised-payload")
+            if rule == "disguised-payload" or (CODE_AUX_RE.search(text) and (HEXRUN_RE.search(compact) or len(max(text.split("\n"), key=len, default="")) > 2000)):
                 self.add("DANGER", "disguised-payload", rel, "code hidden in a .vscode data file")
+            elif rule:
+                self.add("DANGER", rule, rel, FEED_WORDS + m[0])
 
     def package(self, rel, text):
         j = load_json(text)
@@ -1285,9 +1657,12 @@ class Scan:
         for _, _, target in resolved:
             if target not in self.flagged and disguised(target):
                 blob = read_sample(os.path.join(self.root, target))
-                if blob and blob.sha not in self.allow and looks_like_code(blob.data):
-                    self.add("DANGER", "disguised-payload", target,
-                             f"is run as code but disguised as {os.path.splitext(target)[1] or 'a data file'}")
+                if blob and blob.sha not in self.allow:
+                    if looks_like_code(blob.data):
+                        self.add("DANGER", "disguised-payload", target,
+                                 f"is run as code but disguised as {os.path.splitext(target)[1] or 'a data file'}")
+                    else:
+                        self.feed_hit(target, decode(blob.data), "a file that is run as code")
         for src, label, target in resolved:
             if target not in self.flagged and auto_label(label):
                 self.autorun_target(src, label, target)
@@ -1302,7 +1677,8 @@ class Scan:
             return
         text = decode(blob.data)
         what = f"{label} in {src} runs {target}, which "
-        if looks_obfuscated(text) or marker_hits(text):
+        built, listed = indicators(text)
+        if looks_obfuscated(text) or built:
             self.add("DANGER", "autorun-payload", target, what + "is obfuscated malware code")
         elif RUNTIME_DROP_RE.search(text) and SPAWN_RE.search(text):
             self.add("DANGER", "autorun-payload", target, what + "downloads the Bun runtime to run a payload (Shai-Hulud worm loader)")
@@ -1310,11 +1686,153 @@ class Scan:
             self.add("DANGER", "ai-cli-abuse", target, what + "starts an AI coding assistant with its safety checks off")
         elif blob.size >= BIG_PAYLOAD and max(map(len, text.split("\n"))) >= BIG_LINE and SECRET_HUNT_RE.search(text):
             self.add("DANGER", "autorun-payload", target, what + f"is a {blob.size // MB} MB minified bundle that hunts for tokens")
+        elif listed:
+            self.add("DANGER", "feed-indicator", target, what + FEED_WORDS + listed[0])
 
 
 def summary(code, findings, error=""):
     """One line for shell scripts, so none of them has to parse JSON (or guess what a missing result means)."""
     return f"{code} " + ("; ".join(f"{rel}: {detail}" for _, _, rel, detail in findings[:3]) or error)
+
+
+def take_option(argv, name):
+    """(value, argv without the option) for `--name=VALUE` or `--name VALUE`; value is None when it is not given."""
+    out, value, i = [], None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == name and i + 1 < len(argv):
+            value, i = argv[i + 1], i + 2
+        elif a.startswith(name + "="):
+            value, i = a.split("=", 1)[1], i + 1
+        else:
+            out.append(a)
+            i += 1
+    return value, out
+
+
+def seconds_from(value):
+    try:
+        n = float(value)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def supervise(argv, seconds, root, as_json, as_summary):
+    """Run this scanner again as a child process and stop it for good after `seconds`. A pattern running inside Python's
+    regex engine can't be interrupted from the same process (not by a thread, not by a signal), so a file built to stall
+    scanners is only stopped from outside. A timeout is exit 4, 'could not finish': never clean, never malware."""
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if k != "ARDVANE_MAX_SECONDS"}
+    kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    msg = ""
+    try:
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv, stdin=subprocess.DEVNULL, env=env, **kw)
+    except OSError as e:
+        child, msg = None, f"checkrepo: the scan could not start ({e})"
+    if child:
+        try:
+            code = child.wait(timeout=seconds)
+            return code if code in (0, 1, 2, 3, 4) else EXIT_ERROR
+        except subprocess.TimeoutExpired:
+            msg = (f"checkrepo: the scan did not finish within {seconds:g} seconds and was stopped. A file here may be built to "
+                   "stall scanners. The folder is NOT checked - this is not a clean result.")
+        finally:
+            if child.poll() is None:
+                try:
+                    if os.name == "nt":
+                        child.kill()
+                    else:
+                        import signal
+                        os.killpg(child.pid, signal.SIGKILL)
+                except OSError:
+                    child.kill()
+                child.wait()
+    if as_json:
+        print(json.dumps({"root": root, "exit": EXIT_ERROR, "error": msg, "findings": []}))
+    elif as_summary:
+        print(summary(EXIT_ERROR, [], msg))
+    else:
+        print(msg, file=sys.stderr)
+    return EXIT_ERROR
+
+
+def verdict_of(s):
+    danger = [f for f in s.findings if f[0] == "DANGER"]
+    warn = [f for f in s.findings if f[0] == "WARNING"]
+    return danger, warn, (EXIT_DANGER if danger else (EXIT_WARNING if warn else EXIT_CLEAN))
+
+
+def not_scanned_json(s):
+    return {"files": sum(n for n, _, _ in s.not_scanned.values()), "reasons": {w: v[0] for w, v in sorted(s.not_scanned.items())}}
+
+
+def emit(root, s, quiet, as_json, as_summary):
+    """Print one scan's result the way the options ask; returns its exit code."""
+    danger, warn, code = verdict_of(s)
+    if as_json:
+        print(json.dumps({"root": root, "exit": code, "findings": s.findings, "not_scanned": not_scanned_json(s),
+                          "feed_error": FEED_ERROR or None,
+                          "feed": {"sequence": FEED["sequence"], "published": FEED["published"]} if FEED else None}))
+        return code
+    if as_summary:
+        print(summary(code, danger + warn))
+        return code
+    tty = sys.stdout.isatty() or os.environ.get("CHECKREPO_COLOR") == "1"
+    R, Y, G, D, X = ("\033[1;31m", "\033[1;33m", "\033[1;32m", "\033[2m", "\033[0m") if tty else ("",) * 5
+    feed_line = f"{Y}Detection list: {FEED_ERROR} - only the built-in detections were used.{X}" if FEED_ERROR else ""
+    if not s.findings:
+        if not quiet:
+            if feed_line:
+                print(feed_line)
+            print(f"{G}✅ checkrepo: no signs of malware found{X} {D}({root}){X}")
+        return code
+    print()
+    if danger:
+        print(f"{R}🛑 DANGER — malware found. Do NOT open this folder in VS Code/Cursor and do NOT run npm install.{X}")
+    else:
+        print(f"{Y}⚠️  checkrepo: unusual settings found (not necessarily malware — please review){X}")
+    print(f"{D}{root}{X}")
+    for sev, rule, rel, detail in danger + warn:
+        mark = f"{R}✗{X}" if sev == "DANGER" else f"{Y}!{X}"
+        print(f"  {mark} {rel}  — {detail}")
+    if s.not_scanned_summary():
+        print(f"  {Y}{s.not_scanned_summary()}{X}")
+    if feed_line:
+        print(f"  {feed_line}")
+    if danger:
+        print(f"\n  What to do: see docs/after-a-scan/if-danger-found.md in Ardvane (cut off access first, then clean).")
+        print(f"  Sure it's a false alarm? Allow that exact file: add its SHA-256 to ~/.config/checkrepo/allowlist")
+    print()
+    return code
+
+
+def scan_each(root, quiet, as_json, as_summary, flags):
+    """--each: every folder inside `root` is its own scan (the push check puts each commit in a folder). Exit 1 if any
+    has malware, else 4 if any could not be scanned, else 2 for warnings, else 0."""
+    worst = EXIT_CLEAN
+    rank = {EXIT_CLEAN: 0, EXIT_WARNING: 1, EXIT_ERROR: 2, EXIT_DANGER: 3}
+    for name in sorted(os.listdir(root)):
+        sub = os.path.join(root, name)
+        if os.path.islink(sub) or not os.path.isdir(sub):
+            continue
+        try:
+            s = Scan(sub, "--include-deps" in flags, "--all-files" in flags)
+            s.walk()
+        except Exception as e:                  # one folder failing must not hide what is in the others
+            code = EXIT_ERROR
+            msg = f"checkrepo: the scan of {name} could not finish ({e.__class__.__name__}: {e})"
+            print(json.dumps({"dir": name, "exit": code, "error": msg, "findings": []}) if as_json else msg, file=sys.stdout if as_json else sys.stderr)
+        else:
+            if as_json:
+                danger, warn, code = verdict_of(s)
+                print(json.dumps({"dir": name, "exit": code, "findings": s.findings, "not_scanned": not_scanned_json(s)}))
+            else:
+                code = emit(sub, s, quiet, False, as_summary)
+        sys.stdout.flush()
+        if rank[code] > rank[worst]:
+            worst = code
+    return worst
 
 
 def main(argv):
@@ -1331,6 +1849,8 @@ def main(argv):
             stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
+    given, argv = take_option(argv, "--max-seconds")
+    limit = seconds_from(given if given is not None else os.environ.get("ARDVANE_MAX_SECONDS"))
     quiet = "--quiet" in argv
     as_json = "--json" in argv
     as_summary = "--summary" in argv
@@ -1339,6 +1859,10 @@ def main(argv):
     if not os.path.isdir(root):
         print(f"checkrepo: '{root}' is not a folder", file=sys.stderr)
         return EXIT_USAGE
+    if limit:
+        return supervise(argv, limit, root, as_json, as_summary)
+    if "--each" in argv:
+        return scan_each(root, quiet, as_json, as_summary, argv)
     try:
         s = Scan(root, "--include-deps" in argv, "--all-files" in argv)
         s.walk()
@@ -1349,36 +1873,7 @@ def main(argv):
         else:
             print(summary(EXIT_ERROR, [], msg) if as_summary else msg, file=sys.stdout if as_summary else sys.stderr)
         return EXIT_ERROR
-    danger = [f for f in s.findings if f[0] == "DANGER"]
-    warn = [f for f in s.findings if f[0] == "WARNING"]
-    code = EXIT_DANGER if danger else (EXIT_WARNING if warn else EXIT_CLEAN)
-    if as_json:
-        print(json.dumps({"root": root, "exit": code, "findings": s.findings,
-                          "feed": {"sequence": FEED["sequence"], "published": FEED["published"]} if FEED else None}))
-        return code
-    if as_summary:
-        print(summary(code, danger + warn))
-        return code
-    tty = sys.stdout.isatty() or os.environ.get("CHECKREPO_COLOR") == "1"
-    R, Y, G, D, X = ("\033[1;31m", "\033[1;33m", "\033[1;32m", "\033[2m", "\033[0m") if tty else ("",) * 5
-    if not s.findings:
-        if not quiet:
-            print(f"{G}✅ checkrepo: no signs of malware found{X} {D}({root}){X}")
-        return code
-    print()
-    if danger:
-        print(f"{R}🛑 DANGER — malware found. Do NOT open this folder in VS Code/Cursor and do NOT run npm install.{X}")
-    else:
-        print(f"{Y}⚠️  checkrepo: unusual settings found (not necessarily malware — please review){X}")
-    print(f"{D}{root}{X}")
-    for sev, rule, rel, detail in danger + warn:
-        mark = f"{R}✗{X}" if sev == "DANGER" else f"{Y}!{X}"
-        print(f"  {mark} {rel}  — {detail}")
-    if danger:
-        print(f"\n  What to do: see docs/after-a-scan/if-danger-found.md in Ardvane (cut off access first, then clean).")
-        print(f"  Sure it's a false alarm? Allow that exact file: add its SHA-256 to ~/.config/checkrepo/allowlist")
-    print()
-    return code
+    return emit(root, s, quiet, as_json, as_summary)
 
 
 if __name__ == "__main__":

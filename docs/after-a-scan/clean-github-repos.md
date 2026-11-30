@@ -1,7 +1,9 @@
 # Cleaning infected GitHub repositories
 
-**Do [step 2 of if-danger-found.md](if-danger-found.md#2-cut-off-access-do-this-before-cleaning-anything) first.**
-If the attacker still has access, they will simply push the malware again.
+**Do steps 0 to 2 of [if-danger-found.md](if-danger-found.md#2-cut-off-access-after-step-1-before-cleaning-anything) first:** disconnect the
+computer, check for and quarantine token watchers, then cut off access and verify it is gone (including the whole OAuth app
+authorization, not only tokens). If the attacker still has access, they will simply push the malware again, and revoking before
+the watcher check can set off a wiper (some worms wipe files when the stolen token stops working).
 
 ## Why a normal "remove malware" commit isn't enough
 

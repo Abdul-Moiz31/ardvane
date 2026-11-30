@@ -1,0 +1,49 @@
+name: false-alarm gate (weekly)
+
+# Ardvane must never call real, popular open-source code malware. Once a week (and on demand) this scans the current
+# version of a fixed set of well-known projects and fails if any of them comes back DANGER. It needs the network, so it
+# is not part of the per-change tests; the synthetic families and the offline clean-code gate are in
+# scanner/tests/test_corpus.py.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: popular projects must scan clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Scan each project (any DANGER fails the job)
+        shell: bash
+        env:
+          ARDVANE_NO_FEED: "1"
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/corpus"
+          failed=0
+          for repo in pallets/flask psf/requests django/django expressjs/express babel/babel webpack/webpack \
+                      prettier/prettier eslint/eslint FortAwesome/Font-Awesome tailwindlabs/tailwindcss lodash/lodash \
+                      javascript-obfuscator/javascript-obfuscator; do
+            dir="$RUNNER_TEMP/corpus/${repo//\//__}"
+            if ! git clone --quiet --depth 1 --no-recurse-submodules "https://github.com/$repo.git" "$dir"; then
+              echo "::warning::could not download $repo"; continue
+            fi
+            python scanner/checkrepo.py --max-seconds=300 --all-files --quiet "$dir"; rc=$?
+            echo "$repo -> exit $rc"
+            if [ "$rc" -eq 1 ] || [ "$rc" -eq 4 ]; then
+              echo "::error::false alarm or unfinished scan on $repo"; failed=1
+            fi
+          done
+          exit $failed

@@ -46,6 +46,20 @@ jobs:
         run: |
           python scanner/tests/test_feed.py
           python .github/scripts/build_feed.py --check
+      - name: Hostile input (no hangs, files that could not be scanned are reported, BOM and UTF-16 settings, push checks every commit)
+        run: python scanner/tests/test_robust.py
+      - name: Fixer safety (look-alike processes are left alone, undo never overwrites your edits, locking)
+        run: python scanner/tests/test_autofix_safety.py
+      - name: Detection list expiry, rollback floor and entry guardrails
+        run: python scanner/tests/test_feed_guard.py
+      - name: GitHub audit honesty (unreadable is never protected), report text safety, one issue per repository
+        run: python scanner/tests/test_github_honesty.py
+      - name: Token watchers and the recovery order
+        run: python scanner/tests/test_watchers.py
+      - name: Scripts end to end in a throw-away home (daily check, scan, install and uninstall, Windows scripts as text)
+        run: python scanner/tests/test_scripts.py
+      - name: Detection corpus (every attack family, a clean-code gate)
+        run: python scanner/tests/test_corpus.py
       - name: Python 3.8 syntax level (scanner, GitHub check, dashboard backend)
         shell: bash
         run: for f in scanner/*.py app/dashboard.py app/backend/*.py; do python -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), feature_version=(3, 8))" "$f" || exit 1; done
@@ -80,6 +94,12 @@ jobs:
           python-version: "3.12"
       - name: Backend tests (API security checks, parsing, validation)
         run: python app/tests/test_backend.py
+      - name: Dashboard health notices and recovery checklist order
+        run: |
+          python app/tests/test_selfhealth.py
+          python app/tests/test_recovery.py
+      - name: Docs claims (known-false statements and quoted numbers match the code)
+        run: python app/tests/test_docs_claims.py
 
   package:
     name: package (${{ matrix.os }})

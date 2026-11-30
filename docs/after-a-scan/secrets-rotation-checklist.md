@@ -8,6 +8,10 @@ crypto wallets.
 
 Do it **from a clean device** if you can (or after reinstalling), otherwise the new secrets can be stolen too.
 
+> **Order first.** Don't start here. Disconnect the computer, check for token watchers and quarantine them, cut off GitHub access and
+> verify it ([`if-danger-found.md`](if-danger-found.md)), then rotate. Some worms wipe files when the GitHub token they stole stops
+> working (SANS Internet Storm Center, SafeDep, Akamai, Elastic Security Labs, 2026), and revoking it while the infected computer is online can set that off.
+
 ## 1. Accounts (passwords + sign out all other sessions)
 
 Changing a password doesn't always end existing sessions — stolen browser cookies can keep working. On every
@@ -24,7 +28,7 @@ important site, use **"sign out of all other sessions"** as well.
 
 ## 2. Developer tokens and keys
 
-- [ ] GitHub personal access tokens, OAuth apps, GitHub CLI (`gh auth logout`, then revoke on github.com)
+- [ ] GitHub personal access tokens, the **whole authorization** of OAuth apps and of the GitHub CLI (not only their tokens: it lives on GitHub and survives a reinstall), then `gh auth logout`. Afterwards check in a private window that nothing is still signed in
 - [ ] SSH keys (create new ones — ideally in hardware-backed storage, see the hardening checklist)
 - [ ] npm tokens (npmjs.com → Access Tokens) and two-factor for publishing
 - [ ] PyPI / Docker Hub / other registry tokens

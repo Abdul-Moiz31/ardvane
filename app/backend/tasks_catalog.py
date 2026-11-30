@@ -10,25 +10,44 @@ GUIDE = "#learn/after-a-scan/"
 
 # ---------------------------------------------------------------------------------------------- after a DANGER
 # Created together, once, when the first DANGER of an incident is found. Order follows if-danger-found.md.
+# Findings that mean a token watcher may be present: while one is open, cutting off access must wait (see tasks.py).
+WATCHER_FINDING = re.compile(r"possible token watcher|ERASES YOUR HOME FOLDER|gh-token-monitor|kitty-monitor", re.I)
+WATCHER_WARNING = ("WARNING: a possible token watcher is still open in your to-do list. Some worms leave a background program that "
+                   "wipes files when the stolen token stops working, so do not revoke, rotate or sign out of anything until "
+                   "that item is dealt with. ")
+
 INCIDENT = [
+    {"id": "incident-0-isolate", "title": "Disconnect this computer first",
+     "detail": "Some worms leave a background program that checks the GitHub token it stole about once a minute and runs a "
+               "destructive step (reported as wiping the home folder) when GitHub stops accepting it. Taking the computer "
+               "off the network first prevents that. Revoking comes later.",
+     "steps": [("Turn Wi-Fi off and unplug the network cable. Keep it off until the watcher check below is done", ""),
+               ("Do NOT revoke tokens, sign out of GitHub, change passwords or run `gh auth logout` on this computer yet", ""),
+               ("Run a quick scan and look for token watchers: findings that say \"possible token watcher\", gh-token-monitor or kitty-monitor", "#scan"),
+               ("If one was found: quarantine it with the Fix button (it is stopped first, then moved; nothing is deleted) and back up your important files", "#scan"),
+               ("Use your phone or another computer for the GitHub steps that follow", "")],
+     "link": GUIDE + "if-danger-found.md"},
     {"id": "incident-1-stop", "title": "Stop: don't open or run the affected project",
      "detail": "Opening it in an editor or running npm install can start the malware.",
      "steps": [("Don't open the affected project in VS Code, Cursor or any editor", ""),
                ("Don't run npm install, npm run or any script inside it", ""),
-               ("If the scan found malware running or an attacker connection: turn Wi-Fi off and do the next steps from your phone", ""),
+               ("If the scan found malware running or an attacker connection, keep Wi-Fi off and use your phone for the next steps", ""),
                ("Keep the scan report — you'll need it for your team and for GitHub Support", "#reports")],
      "link": GUIDE + "if-danger-found.md"},
     {"id": "incident-2-cut-access", "title": "Cut off the attacker's access to GitHub",
-     "detail": "Do this before cleaning anything, or the malware is pushed straight back. Use another device if you can. "
-               "Exception: if the scan found gh-token-monitor or kitty-monitor, quarantine those FIRST - they erase your "
-               "home folder when their token is revoked.",
+     "detail": "Do this after the computer is off the network and no token watcher is left, but before cleaning anything, "
+               "or the malware is pushed straight back. Use another device if you can. If the scan found a token watcher, "
+               "gh-token-monitor or kitty-monitor, quarantine it FIRST: some worms wipe files when their token is revoked.",
      "steps": [("Sign out every GitHub session", GH + "sessions"),
                ("Change your GitHub password and use a passkey or authenticator app for 2FA", GH + "security"),
                ("Delete all personal access tokens (classic and fine-grained)", GH + "tokens"),
-               ("Revoke authorized OAuth apps you don't recognise, including the GitHub CLI", GH + "applications"),
+               ("Revoke the whole authorization of every OAuth app you don't recognise, including the GitHub CLI, not only its tokens (the grant lives on GitHub and survives reinstalling your computer)", GH + "applications"),
                ("Delete all SSH keys (add new ones later)", GH + "keys"),
                ("Repeat for every GitHub account you used on this computer (for example a work account)", ""),
-               ("On this computer: run `gh auth logout` and remove saved GitHub logins from your keychain", "")],
+               ("On this computer: run `gh auth logout` and remove saved GitHub logins from your keychain", ""),
+               ("Verify: open github.com in a private window and sign in fresh; `gh auth status` should say you are not logged in", ""),
+               ("Verify: Authorized OAuth Apps and Authorized GitHub Apps show nothing you don't recognise (no GitHub CLI left)", GH + "applications"),
+               ("Verify: the security log shows no new tokens, keys or logins after this point", GH + "security-log")],
      "link": GUIDE + "if-danger-found.md"},
     {"id": "incident-3-scope", "title": "Find out how far it went",
      "detail": "The worm pushes into every repository you can reach, including other people's.",
@@ -154,6 +173,22 @@ FINDING_RULES = [
 # Findings from hostcheck (worm persistence, AI-agent configs, extensions). The wiper rule comes first: for these, cutting
 # off access - the first step everywhere else - is what triggers the damage.
 FINDING_RULES[:0] = [
+    {"match": re.compile(r"possible token watcher", re.I), "level": "",
+     "title": "Isolate first: possible token watcher",
+     "detail": "A background job here may watch a GitHub token and wipe files when it stops working. Revoking the token first "
+               "could set it off, so do not revoke, rotate or sign out of anything yet.",
+     "steps": [("Turn Wi-Fi off and unplug the network cable; keep it off until this is dealt with", ""),
+               ("Don't revoke, rotate or log out of GitHub on this computer yet", ""),
+               ("Open the file named in the finding and read what it runs. If you did not set it up, treat it as an infection", ""),
+               ("Quarantine it with the Fix button (stopped first, moved, nothing deleted), then back up your important files", "#scan"),
+               ("Run a new scan, then follow the recovery guide: cut off access and rotate tokens", GUIDE + "if-danger-found.md")]},
+    {"match": re.compile(r"git setting core\.(?:fsmonitor|sshCommand|askPass|pager|editor)\b", re.I), "level": "",
+     "title": "Check a git setting that runs a program",
+     "detail": "Git runs this program every time you use it. A worm can plant one to run its code.",
+     "steps": [("Look at the value: `git config --global --get <key>` (the key is named in the finding)", ""),
+               ("If you set it yourself and know the program, keep it", ""),
+               ("Otherwise remove it: `git config --global --unset <key>`", ""),
+               ("If you did not set it, treat it as an infection and follow the recovery guide", GUIDE + "if-danger-found.md")]},
     {"match": re.compile(r"ERASES YOUR HOME FOLDER|gh-token-monitor|kitty-monitor", re.I), "level": "danger",
      "title": "Quarantine the wiper BEFORE you revoke any token",
      "detail": "This program watches the GitHub token it stole and erases your home folder when the token stops working. "
@@ -210,6 +245,14 @@ FINDING_RULES[:0] = [
      "detail": "macOS keeps background jobs out of Documents, Desktop and Downloads, so projects there weren't checked.",
      "steps": [("Open the Overview and press \"Scan them now\"", "#overview"),
                ("Optional: keep your projects in a folder like ~/code and add it in Settings, so the daily check covers them on its own", "#settings")]},
+    {"match": re.compile(r"your git is \d+\.\d+", re.I), "level": "warn",
+     "title": "Update git",
+     "detail": "Your git is older than the November 2026 security release. A malicious repository can run code on your computer while "
+               "it is cloned (CVE-2026-111760): with submodules is the known route, and a plain clone is affected too.",
+     "steps": [("Update git: macOS `brew install git` (or update the Xcode command line tools), Linux your package manager, Windows git-scm.com", "https://git-scm.com/downloads"),
+               ("Run `git --version` in a new terminal to confirm; use the version named in the finding or newer", ""),
+               ("Until then, only clone repositories you trust, with or without submodules", ""),
+               ("A Mac or Linux git can already carry the fix without a new version number; if yours does, updating is still the way to be sure", "")]},
     {"match": re.compile(r"init\.templateDir", re.I), "level": "warn",
      "title": "Check your git template folder",
      "detail": "Git copies this folder into every repository you create or clone - a way to plant hooks everywhere.",

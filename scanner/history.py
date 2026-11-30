@@ -31,15 +31,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import queue
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kitlib import DEST, load_checkrepo, safe_output, write_json  # noqa: E402
+from kitlib import DEST, load_checkrepo, log_change, safe_output, write_json  # noqa: E402
 
 WORK_ROOT = os.path.join(DEST, "history")
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 MAX_BLOB = 5 * 1024 * 1024          # file versions checked, as checkrepo reads files whole up to this size
 MAX_BLOBS = 50_000                  # distinct file versions checked per repository
+BLOB_SECONDS = float(os.environ.get("ARDVANE_BLOB_SECONDS") or 60)   # one file version that takes longer is skipped and counted
 SKIP_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock")   # every version is huge
 # git must never run anything from the repository it reads or rewrites
 SAFE = ["-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never",
@@ -110,6 +113,69 @@ def read_blobs(git_dir, shas):
     return out
 
 
+UNCHECKED = {"too-large": f"larger than {MAX_BLOB // 1024 // 1024} MB", "over-cap": f"beyond the first {MAX_BLOBS} checked",
+             "bad-path": "with a path this computer can't store", "stalled": "took too long to scan (a file built to stall scanners?)",
+             "unreadable": "were binary, unreadable or in an encoding the scanner can't read"}
+
+
+def worker(tmp, names):
+    """Child process: scan each version folder `tmp/<sha>` on its own and print one JSON line per folder as it finishes. A
+    pattern stuck in Python's regex engine can't be interrupted from inside, so scan_versions kills this process instead."""
+    cr = load_checkrepo()
+    for sha in names:
+        s = cr.Scan(os.path.join(tmp, sha), all_files=True)
+        s.walk()
+        print(json.dumps({"sha": sha, "findings": [f for f in s.findings if f[1] != "scan-error"],
+                          "not_scanned": s.not_scanned_summary() or None}), flush=True)
+
+
+def scan_versions(tmp, shas, unchecked):
+    """[(sha, rule, path, detail, severity)] for the version folders `shas` in `tmp`, scanned in a child process that is
+    killed and restarted when one version takes longer than BLOB_SECONDS: that version is counted in unchecked["stalled"]."""
+    rows, remaining = [], list(shas)
+    while remaining:
+        listing = os.path.join(tmp, "list.txt")
+        with open(listing, "w") as f:
+            f.write("\n".join(remaining))
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--scan-worker", tmp, listing], stdout=subprocess.PIPE,
+                                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lines = queue.Queue()
+        def pump(child=child, lines=lines):
+            for l in child.stdout:
+                lines.put(l)
+            lines.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        done, hung = set(), False
+        while True:
+            try:
+                line = lines.get(timeout=BLOB_SECONDS)
+            except queue.Empty:
+                hung = True
+                break
+            if line is None:
+                break
+            try:
+                got = json.loads(line)
+            except ValueError:
+                continue
+            done.add(got["sha"])
+            for sev, rule, path, detail in got["findings"]:
+                if rule == "not-scanned":
+                    unchecked["unreadable"] += 1       # counted once for the whole history, not per file version
+                    continue
+                rows.append((got["sha"], rule, path, detail, sev))
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        child.stdout.close()
+        remaining = [x for x in remaining if x not in done]
+        if remaining:
+            bad = remaining.pop(0)                 # the first one not reported is the one that stalled or crashed the scanner
+            unchecked["stalled"] += 1
+            shutil.rmtree(os.path.join(tmp, bad), ignore_errors=True)
+    return rows
+
+
 def scan_git_dir(git_dir, label=""):
     """Check every distinct file version in the history. Returns a result dict (see main)."""
     cr = load_checkrepo()
@@ -125,32 +191,36 @@ def scan_git_dir(git_dir, label=""):
     size = sizes(git_dir, wanted)
     big = [s for s in wanted if size.get(s, 0) > MAX_BLOB and s not in named]
     wanted = [s for s in wanted if s not in big]
+    over_cap = 0
     if len(wanted) > MAX_BLOBS:
-        result["notes"].append(f"only the first {MAX_BLOBS} of {len(wanted)} file versions were checked")
+        over_cap = len(wanted) - MAX_BLOBS
         wanted = wanted[:MAX_BLOBS]
-    if big:
-        result["notes"].append(f"{len(big)} file versions over {MAX_BLOB // 1024 // 1024} MB were not checked")
     result["notes"].append("lockfile versions are not checked in history (the latest lockfile is, by checkrepo)")
     say("phase", text=f"checking {len(wanted)} file versions from {commits} commits")
+    unchecked = {"too-large": len(big), "over-cap": over_cap, "bad-path": 0, "stalled": 0, "unreadable": 0}
     tmp = tempfile.mkdtemp(prefix="ardvane-history-")
     try:
+        written = []
         for start in range(0, len(wanted), 2000):
             chunk = wanted[start:start + 2000]
             for sha, data in read_blobs(git_dir, chunk).items():
                 parts = [p for p in allb[sha].split("/") if p not in ("", ".", "..")]
-                dest = os.path.join(tmp, sha, *parts)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "wb") as f:
-                    f.write(data)
+                try:
+                    if not parts:
+                        raise ValueError("no usable path")
+                    dest = os.path.join(tmp, sha, *parts)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "wb") as f:
+                        f.write(data)
+                    written.append(sha)
+                except (OSError, ValueError):          # a path this system can't hold (too long, NUL, bad bytes): skip this one
+                    unchecked["bad-path"] += 1
+                    shutil.rmtree(os.path.join(tmp, sha), ignore_errors=True)
             say("progress", done=min(start + 2000, len(wanted)), total=len(wanted))
         say("phase", text="checking each file version at its own path")
-        for sha in os.listdir(tmp):                            # one small scan per version: path rules see the real path
-            s = cr.Scan(os.path.join(tmp, sha), all_files=True)
-            s.walk()
-            for sev, rule, path, detail in s.findings:
-                if rule != "scan-error":
-                    result["findings"].append({"severity": sev, "rule": rule, "path": path, "detail": detail, "blob": sha})
-        result["checked"] = len(wanted)
+        for sha, rule, path, detail, sev in scan_versions(tmp, written, unchecked):
+            result["findings"].append({"severity": sev, "rule": rule, "path": path, "detail": detail, "blob": sha})
+        result["checked"] = len(wanted) - unchecked["bad-path"] - unchecked["stalled"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     # where each bad file version lives: is it in the current files of a branch or tag, or only in older commits?
@@ -179,6 +249,15 @@ def scan_git_dir(git_dir, label=""):
         f["where"] = (f"in the current files of {len(live)} branch(es)/tag(s): " + ", ".join(f["live_refs"][:4]) if live else
                       "only in older commits - removed in " + (", ".join(removed[:3]) or "a later commit") +
                       f", still in the history of {len(holders)} branch(es)/tag(s)")
+    for why, n in unchecked.items():
+        if n:
+            result["notes"].append(f"{n} file versions {UNCHECKED[why]}")
+    if any(unchecked.values()):
+        total = sum(unchecked.values())
+        result["not_scanned"] = total
+        result["findings"].append({"severity": "WARNING", "rule": "not-scanned", "path": "(history)", "blob": "",
+                                   "detail": f"Not scanned: {total} file versions ({', '.join(f'{n} {UNCHECKED[w]}' for w, n in unchecked.items() if n)}). "
+                                             "A clean result does not cover them.", "where": "in the history"})
     return result
 
 
@@ -207,6 +286,12 @@ def plan_actions(findings):
     actions, manual = {}, []
     for f in findings:
         if f["severity"] != "DANGER" or f["blob"] in actions:
+            continue
+        if f["rule"] == "feed-indicator":
+            # found only through the downloaded detection list, which is trusted less than the built-in rules: never deleted
+            # or cut automatically, a person decides
+            f["note"] = "matched only a detection-list entry: nothing is removed automatically; a person has to decide"
+            manual.append(f)
             continue
         name = os.path.basename(f["path"]).lower()
         cut = autofix.CUT.get(f["rule"])
@@ -384,6 +469,8 @@ def push(workdir):
     plan["pushed"] = r.returncode == 0
     plan["pushed_at"] = time.time() if plan["pushed"] else None
     write_json(os.path.join(workdir, "plan.json"), plan)
+    if plan["pushed"]:
+        log_change("GitHub: pushed a rewritten history", plan.get("remote", ""), f"{len(refspecs)} branches and tags rewritten (backup kept)")
     if r.returncode != 0:
         raise RuntimeError("GitHub refused the push - nothing was changed. " + _push_hint(plan["push_output"]))
     return plan
@@ -399,6 +486,10 @@ def _push_hint(output):
 
 # ---------------------------------------------------------------------------------------------- command line
 def main(argv):
+    if len(argv) == 3 and argv[0] == "--scan-worker":          # internal: see worker()
+        with open(argv[2]) as f:
+            worker(argv[1], [l for l in f.read().split("\n") if l])
+        return 0
     safe_output()
     as_json = "--json" in argv
     args = [a for a in argv if a != "--json"]

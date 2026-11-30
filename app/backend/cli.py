@@ -12,7 +12,7 @@ import webbrowser
 
 import subprocess
 
-from . import actions, launcher
+from . import actions, doctor, launcher
 from .config import APP_NAME, IDLE_LIMIT, INSTALLED, INSTANCE, KIT, VERSION
 from .server import App, Handler
 from .system import kit_env, python_exe, read_json, write_private
@@ -36,11 +36,13 @@ USAGE = f"""{APP_NAME} {VERSION}: protection against malware that spreads throug
                                        block force pushes to your repositories with a GitHub ruleset
   {PROG} report-owner OWNER/NAME      scan a repository shared with you and write the report its owner needs
   {PROG} sandbox OWNER/NAME|FOLDER    open a coding test in a throwaway container, after scanning it
+  {PROG} log [N]                      everything Ardvane has changed (fixes, GitHub rulesets, issues, sandboxes)
+  {PROG} doctor                       print versions and what is switched on, to paste into a bug report (no secrets)
   {PROG} secrets                      find credentials in plain text files and see how to move off them
   {PROG} launcher [--remove]          add (or remove) the app icon
   {PROG} --version
 
-The dashboard runs on 127.0.0.1 and closes itself about 20 minutes after you stop using it.
+The dashboard runs on 127.0.0.1 and closes itself about 20 minutes after you close the page.
 """
 
 
@@ -96,7 +98,7 @@ def serve(open_browser=True, port=0):
     threading.Thread(target=_watchdog, daemon=True).start()
     signal.signal(signal.SIGTERM, _stop_on_sigterm)
     print(f"{APP_NAME} is running on this computer only (port {App.port}).", flush=True)
-    print("It closes itself about 20 minutes after you stop using it, or press Ctrl+C.", flush=True)
+    print("It closes itself about 20 minutes after you close the page, or press Ctrl+C.", flush=True)
     if open_browser:
         webbrowser.open(url)
     else:
@@ -140,20 +142,34 @@ def _check_github(args):
     return _scanner("github_check.py", [x for r in repos for x in ("--repo", r)] + [a for a in args if a.startswith("-")])
 
 
+def _logged(code, really, action):
+    """Note a finished protect / unprotect in the change log (not a dry run, not a failure); passes the exit code on."""
+    if code == 0 and really:
+        sys.path.insert(0, os.path.join(KIT, "scanner"))
+        try:
+            import kitlib
+            kitlib.log_change(action, "git hooks, safe clone, npm and editor settings")
+        except Exception:
+            pass
+    return code
+
+
 # `ardvane <command> ...`: each command runs the same reviewed script the dashboard uses
 COMMANDS = {
     "scan": lambda a: _call(actions.scan_command("--quick" in a, [x for x in a if x != "--quick"])),
     "check": lambda a: _scanner("checkrepo.py", a),
     "check-github": lambda a: _check_github(a),
     "update-detections": lambda a: _scanner("feed.py", ["update"]),
-    "protect": lambda a: _call(actions.installer_command("install", "--dry-run" in a)),
-    "unprotect": lambda a: _call(actions.installer_command("uninstall")),
+    "protect": lambda a: _logged(_call(actions.installer_command("install", "--dry-run" in a)), "--dry-run" not in a, "Protection: turned on"),
+    "unprotect": lambda a: _logged(_call(actions.installer_command("uninstall")), True, "Protection: turned off"),
     "fixes": lambda a: _scanner("autofix.py", a or ["list"]),
     "history": lambda a: _scanner("history.py", a or ["--help"]),
     "branches": lambda a: _scanner("github_protect.py", a or ["list"]),
     "report-owner": lambda a: _scanner("report_owner.py", a or ["--help"]),
     "sandbox": lambda a: _scanner("sandbox.py", a or ["--help"]),
     "secrets": lambda a: _scanner("credaudit.py", a),
+    "log": lambda a: _scanner("activity.py", a),
+    "doctor": lambda a: doctor.main(a),
     "launcher": lambda a: print((launcher.remove() if "--remove" in a else launcher.install())[1]) or 0,
 }
 

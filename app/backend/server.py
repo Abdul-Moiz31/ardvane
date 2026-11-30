@@ -232,8 +232,25 @@ def post_task(b):
                 with settings.editing() as s:
                     settings.set_dismissed(s, tid[2:], True)
             tasks.set_done(tid, bool(b.get("done", True)), resolution)
+    except tasks.Blocked as e:                    # a step that has to wait (a token watcher may still be running)
+        raise ApiError(409, str(e))
     except (KeyError, ValueError, TypeError):
         raise ApiError(404, "task not found")
+    return task_list()
+
+
+def _log(action, target="", detail=""):
+    """Note a change in `ardvane log` (the same record the command line writes). Logging never breaks what it records."""
+    try:
+        kit.module("kitlib").log_change(action, target, detail)
+    except Exception:
+        pass
+
+
+def post_incident(b):
+    """"I ran something I don't trust": open the recovery checklist now, without waiting for a scan to find malware."""
+    tasks.start_incident()
+    _log("Recovery checklist opened", "", "you said you ran something you don't trust")
     return task_list()
 
 
@@ -247,8 +264,10 @@ def post_pick_folder(b):
 
 def post_settings(b):
     """Lists ("github_repos", "folders") take a whole list, {"add": item} or {"remove": item}."""
+    changed = []
     try:
         with settings.editing() as s:
+            before = {k: s.get(k) for k in ("feed_updates", "package_lookups", "update_checks", "autofix")}
             if "github_user" in b:
                 s["github_user"] = settings.clean_github_user(b["github_user"])
             if "github_repos" in b:
@@ -268,8 +287,11 @@ def post_settings(b):
                 s["autofix"] = b["autofix"]
             if "folders" in b:
                 settings.change_folders(b["folders"])
+            changed = [f"{k}: {before[k]} -> {s[k]}" for k in before if s.get(k) != before[k]]
     except ValueError as e:
         raise ApiError(400, str(e))
+    if changed:                                     # the switches that change what Ardvane does on its own or sends out
+        _log("Settings changed", "", "; ".join(changed))
     return {"ok": True}
 
 
@@ -297,6 +319,8 @@ def post_protect(b):
         code, out = actions.installer(action)
         if action == "uninstall" and code == 0:
             actions.set_routine(False)
+        if code == 0:
+            _log("Protection: turned " + ("on" if action == "install" else "off"), "git hooks, safe clone, npm and editor settings")
         return code, out
     return _long_action(go)
 
@@ -305,7 +329,12 @@ def post_routine(b):
     on, at = bool(b.get("on")), str(b.get("time") or "09:00")
     if on and not TIME_RE.fullmatch(at):
         raise ApiError(400, "use a time like 09:00")
-    return _long_action(lambda: actions.set_routine(on, at))
+    def go():
+        code, out = actions.set_routine(on, at)
+        if code == 0:
+            _log("Daily check: " + (f"turned on at {at}" if on else "turned off"))
+        return code, out
+    return _long_action(go)
 
 
 def post_launcher(b):
@@ -314,6 +343,8 @@ def post_launcher(b):
         r = status.routine()
         if code == 0 and r.get("on") and r.get("time"):         # the daily check now starts through the app (or not)
             actions.set_routine(True, r["time"])
+        if code == 0:
+            _log("App icon: " + ("added" if b.get("action") == "install" else "removed"))
         return code, out
     return _long_action(go)
 
@@ -415,8 +446,11 @@ def _protect_module():
 def get_github_branches(q):
     """Repositories the last GitHub audit found open to force pushes, and the ones Ardvane has protected since."""
     gp = _protect_module()
-    cache = kit.module("github_check").read_json(kit.module("github_check").AUDIT_FILE, {})
-    return {"gh": bool(_gh_login()), "audited": cache.get("time"), "exposed": gp.exposed(),
+    login = _gh_login()
+    st = gp.audit_state(login)
+    # audit_state: "none" (never ran / another account), "open", "partial" (some repositories could not be read), "clean"
+    return {"gh": bool(login), "audited": st["checked_at"], "state": st["state"], "other_account": st["other_account"],
+            "exposed": st["exposed"], "unchecked": st["unchecked"],
             "protected": [dict(repo=k, **v) for k, v in gp.protected().items()]}
 
 
@@ -438,7 +472,7 @@ def post_github_branches(b):
             raise ApiError(409, "another change is still running")
         App.busy += 1
     try:
-        results = gp.run(action, chosen)
+        results = gp.run(action, chosen, tags=bool(b.get("tags")) and action == "protect")
     except (RuntimeError, ValueError) as e:
         raise ApiError(400, str(e))
     finally:
@@ -472,8 +506,11 @@ def post_github_issue(b):
         raise ApiError(400, "type the repository name to confirm")
     if not _gh_login():
         raise ApiError(400, "the GitHub CLI isn't signed in: run `gh auth login` in a terminal first")
+    ro = kit.module("report_owner")
     try:
-        url = kit.module("report_owner").open_issue(job.result["repo"], job.result["report"])
+        url = ro.open_issue(job.result["repo"], job.result["report"], force=False)
+    except ro.AlreadyOpened as e:                    # a double click, or a second try: show the first issue instead of a copy
+        return {"ok": True, "already": True, "url": e.url, "message": str(e)}
     except RuntimeError as e:
         raise ApiError(502, str(e))
     return {"ok": True, "url": url}
@@ -520,6 +557,7 @@ def post_update_apply(b):
         raise ApiError(409, "Ardvane is already up to date")
     result = _long_action(updates.apply)
     if result["ok"]:
+        _log("Ardvane updated", "", f"from {VERSION}")
         updates.restart(App.port, App.token, App.httpd.shutdown)
         result["restarting"] = True
     return result
@@ -536,7 +574,7 @@ GET_ROUTES = {"/api/ping": lambda q: {"ok": True}, "/api/state": get_state, "/ap
               "/api/github/branches": get_github_branches, "/api/github/report": get_github_report, "/api/sandbox": get_sandbox,
               "/api/secrets": get_secrets}
 POST_ROUTES = {"/api/ping": lambda b: {"ok": True}, "/api/scan": post_scan, "/api/scan/cancel": post_cancel,
-               "/api/reveal": post_reveal, "/api/dismiss": post_dismiss, "/api/task": post_task, "/api/fix": post_fix, "/api/fix/undo": post_unfix, "/api/pick-folder": post_pick_folder, "/api/feed/update": post_feed_update, "/api/settings": post_settings,
+               "/api/reveal": post_reveal, "/api/dismiss": post_dismiss, "/api/task": post_task, "/api/incident": post_incident, "/api/fix": post_fix, "/api/fix/undo": post_unfix, "/api/pick-folder": post_pick_folder, "/api/feed/update": post_feed_update, "/api/settings": post_settings,
                "/api/protect": post_protect, "/api/routine": post_routine, "/api/launcher": post_launcher, "/api/quit": post_quit,
                "/api/update/check": post_update_check, "/api/update/apply": post_update_apply,
                "/api/history": post_history, "/api/history/cancel": post_history_cancel, "/api/daily/run-now": post_daily_now, "/api/github/enable": post_github_enable,

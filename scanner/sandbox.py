@@ -11,13 +11,13 @@ What happens:
   1. The repository is scanned first, read-only: a GitHub repository on every branch without cloning it, a folder with
      the usual folder scan. If malware is found, nothing is opened (--force overrides, for people who study malware).
   2. A container starts with no folder of yours mounted, no environment variables of yours, no Docker socket, all Linux
-     capabilities dropped (except taking ownership of a copied folder), no new privileges, and limited memory, CPU and processes.
+     capabilities dropped (except the two that let it take ownership of a copied folder), no new privileges, and limited memory, CPU and processes.
   3. The code goes in: a GitHub repository is cloned INSIDE the container (hooks off, shallow, no submodules); a folder
      is copied in. You get a shell in it. Run the test there.
   4. When you leave the shell, the container and everything in it is deleted.
 
 If Docker (or Podman) is installed but not running, it is started for you and waited for (--no-start to not do that).
-If neither is installed, it says where to get one. The first run downloads the image once (about 1.6 GB for the default).
+If neither is installed, it says where to get one. The first run downloads the image once (about 1.6 GB for the default, pinned to an exact version).
 
 --no-network cuts the container off from the network (folders only: a clone needs it). Without it, `npm install` works.
 
@@ -35,13 +35,18 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kitlib import safe_output  # noqa: E402
+from kitlib import log_change, safe_output  # noqa: E402
 import github_check as gc  # noqa: E402
 
-DEFAULT_IMAGE = "node:22-bookworm"           # git, Node, Python and a compiler: what take-home tests usually need
-IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,80}(?::[A-Za-z0-9._-]{1,60})?$")
+# git, Node, Python and a compiler: what take-home tests usually need. Pinned by digest (the multi-architecture index of the
+# official image, checked 26 Nov 2026): the tag moves, the digest does not, so nobody can swap what runs in your sandbox. The
+# price is that it stays as it was until Ardvane's next release moves the pin (the tag is kept in front of it for reading).
+DEFAULT_IMAGE = "node:22-bookworm@sha256:7c400d78797d8cbe3f6bb21d2227b86af4cd24b0014cc9f62ff989cc16de988e"
+IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,80}(?::[A-Za-z0-9._-]{1,60})?(?:@sha256:[a-f0-9]{64})?$")
 LIMITS = ["--memory", "4g", "--cpus", "2", "--pids-limit", "512"]
-LOCKDOWN = ["--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges", "--init"]   # CHOWN only: to own the copied files
+# CHOWN and DAC_READ_SEARCH only, to take ownership of a copied folder: copied files keep your user id, and a folder that is
+# private to you (mode 700) can't even be listed by the container's root without the second one. Nothing of yours is inside.
+LOCKDOWN = ["--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_READ_SEARCH", "--security-opt", "no-new-privileges", "--init"]
 WORKDIR = "/work"
 CLONE = 'git -c core.hooksPath=/dev/null clone --depth 1 --no-recurse-submodules -- "$1" repo'
 
@@ -108,11 +113,74 @@ def start_engine(exe, wait=240, emit=print):
     return False, f"{exe} did not become ready within {wait // 60} minutes: open it yourself, wait for it to say it is running, then try again"
 
 
-def image_present(exe, image):
+def image_present(exe, image, runner=subprocess.run):
+    """Is the image already on this computer? A name@digest is also present when the same name's tag was pulled before and
+    carries that digest (the engine only records the digest form the first time it runs it)."""
+    def inspect(*args):
+        return runner([exe, "image", "inspect", *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     try:
-        return subprocess.run([exe, "image", "inspect", image], capture_output=True, timeout=30, stdin=subprocess.DEVNULL).returncode == 0
+        if inspect(image).returncode == 0:
+            return True
+        if "@" in image:
+            tag, digest = image.split("@", 1)
+            r = inspect(tag, "--format", "{{json .RepoDigests}}")
+            return r.returncode == 0 and digest in (r.stdout or "")
+        return False
     except (OSError, subprocess.SubprocessError):
         return True                 # can't tell: say nothing rather than something wrong
+
+
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def endpoint_is_local(endpoint):
+    """Does this Docker / Podman address point at this computer? Sockets, named pipes and loopback addresses do (a Podman
+    machine or Colima VM listens on one); a tcp:// or ssh:// address of another computer does not."""
+    e = str(endpoint).strip()
+    if not e or e.startswith(("unix://", "npipe://", "fd://", "/")):
+        return True
+    m = re.match(r"^(?:tcp|ssh|http|https)://(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)", e)
+    return bool(m) and m.group(1).strip("[]").lower() in LOCAL_HOSTS
+
+
+def engine_endpoint(exe, env=None, runner=subprocess.run):
+    """The address the engine's command line talks to ('' when it can't be told): DOCKER_HOST / CONTAINER_HOST, else Docker's current context."""
+    env = os.environ if env is None else env
+    host = env.get("DOCKER_HOST" if exe == "docker" else "CONTAINER_HOST", "")
+    if host or exe != "docker":
+        return host
+    try:
+        r = runner([exe, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], capture_output=True, text=True, timeout=20,
+                   stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+MIN_FREE_GB_PULL, MIN_FREE_GB = 4, 1          # the image unpacks to more than its 1.6 GB download; the code and installs need room too
+
+
+def disk_problem(exe, pulling, usage=shutil.disk_usage, system=None):
+    """A sentence when there isn't room for the sandbox, else ''. Linux: the engine's own folder; elsewhere the engine keeps its
+    disk inside a virtual machine, so the user's home disk is the closest thing to look at."""
+    path = os.path.expanduser("~")
+    if (system or sys.platform).startswith("linux"):
+        try:
+            r = subprocess.run([exe, "info", "--format", "{{.DockerRootDir}}" if exe == "docker" else "{{.Store.GraphRoot}}"],
+                               capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            root = r.stdout.strip()
+            path = root if r.returncode == 0 and os.path.isdir(root) else path
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        free = usage(path).free / 1e9
+    except OSError:
+        return ""
+    need = MIN_FREE_GB_PULL if pulling else MIN_FREE_GB
+    if free < need:
+        return (f"only {free:.1f} GB is free and the sandbox needs about {need} GB" +
+                (" (it downloads its image the first time)" if pulling else "") + ": free some space, then run this again")
+    return ""
 
 
 def parse_target(text):
@@ -190,12 +258,26 @@ def open_sandbox(target, image=DEFAULT_IMAGE, network=True, force=False, dry_run
     if not ready:
         print(f"sandbox: {why}", file=sys.stderr)
         return 3
+    endpoint = engine_endpoint(exe)
+    if not endpoint_is_local(endpoint):
+        where = re.sub(r"^[a-z]+://(?:[^@/]*@)?", "", endpoint)
+        if kind == "folder":
+            print(f"sandbox: {exe} is set up to use another computer ({where}), so copying your folder in would send it there: not opened. "
+                  f"Use the {exe} on this computer (docker context use default, or unset DOCKER_HOST) and run this again", file=sys.stderr)
+            return 3
+        print(f"Note: {exe} is set up to use another computer ({where}). The repository is cloned there, not here.")
+    pulling = not image_present(exe, image)
+    problem = disk_problem(exe, pulling)
+    if problem:
+        print(f"sandbox: {problem}", file=sys.stderr)
+        return 3
     ok, message = precheck(kind, spec)
     if not ok and not force:
         print(f"sandbox: {message}", file=sys.stderr)
         return 1
-    if image == DEFAULT_IMAGE and not image_present(exe, image):
+    if image == DEFAULT_IMAGE and pulling:
         print("First run on this computer: downloading the sandbox image (about 1.6 GB). This happens once.")
+    log_change("Sandbox: opened", spec, f"{image.split('@')[0]}, {'network on' if network else 'no network'}")
     print(f"Opening {spec} in a throwaway container ({image}). Nothing of your computer is shared with it.")
     code = 0
     try:

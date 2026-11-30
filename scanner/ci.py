@@ -13,7 +13,8 @@ The job fails on `fail-on`: danger (default), warning, or never.
 
 Configured through environment variables set by action.yml (never interpolated into a shell command):
   ARDVANE_MODE, ARDVANE_FAIL_ON, ARDVANE_REPOS (one per line), ARDVANE_UPDATE ("true": fetch the signed detection
-  list first), ARDVANE_PATH (folder to scan in checkout mode, default the workspace), GH_TOKEN.
+  list first), ARDVANE_PATH (folder to scan in checkout mode, default the workspace), GH_TOKEN, ARDVANE_MAX_SECONDS (hard
+  time limit for the scan, default 300; a scan that doesn't finish fails the job and is never reported as clean).
 """
 import os
 import sys
@@ -43,12 +44,25 @@ def md(value):
     return str(value).replace("|", "\\|").replace("\n", " ").replace("<", "&lt;")
 
 
+class ScanDidNotFinish(Exception):
+    """The scanner timed out or failed: this is not a clean result."""
+
+
 def scan_checkout(path):
-    """[(severity, where, file, detail)] for the checked-out code."""
-    import checkrepo
-    s = checkrepo.Scan(path)
-    s.walk()
-    return [(sev, rel, rel, detail) for sev, _rule, rel, detail in s.findings]
+    """[(severity, where, file, detail)] for the checked-out code. The scanner runs as its own process with a hard time
+    limit (ARDVANE_MAX_SECONDS, default 300): a file built to stall scanners must not hold the job for hours."""
+    import json
+    import subprocess
+    limit = os.environ.get("ARDVANE_MAX_SECONDS", "").strip() or "300"
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "checkrepo.py"), "--json", "--max-seconds=" + limit, path],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        out = json.loads(r.stdout)
+    except (OSError, ValueError) as e:
+        raise ScanDidNotFinish(f"the scanner could not run ({e.__class__.__name__})")
+    if out.get("exit") not in (0, 1, 2):
+        raise ScanDidNotFinish(out.get("error") or "the scanner did not finish")
+    return [(sev, rel, rel, detail) for sev, _rule, rel, detail in out["findings"]]
 
 
 def scan_branches(repos):
@@ -110,7 +124,13 @@ def main():
         if not os.path.isdir(path):
             print(f"::error title=Ardvane::{escape(path)} is not a folder - check out the repository first (actions/checkout)")
             return 2
-        rows, target = scan_checkout(path), os.environ.get("GITHUB_REPOSITORY", path)
+        try:
+            rows, target = scan_checkout(path), os.environ.get("GITHUB_REPOSITORY", path)
+        except ScanDidNotFinish as e:     # never reported as clean, and not as malware either
+            print(f"::error title=Ardvane::The scan could not finish: {escape(e)}. This is NOT a clean result.")
+            append("GITHUB_STEP_SUMMARY", f"## Ardvane malware scan\n\n:warning: **The scan could not finish** - {md(e)}. This is not a clean result.\n")
+            append("GITHUB_OUTPUT", "danger=0\nwarnings=0\nunfinished=true\n")
+            return 0 if fail_on == "never" else 4
     else:
         import github_check
         repos = []

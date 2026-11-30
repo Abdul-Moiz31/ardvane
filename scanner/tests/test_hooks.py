@@ -88,15 +88,113 @@ class PrePush(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(self.remote_has("tmp"))
 
-    def test_a_failing_scanner_warns_but_never_blocks(self):
-        broken = os.path.join(self.tmp, "broken.py")
-        with open(broken, "w") as f:
-            f.write("import sys\nsys.exit(4)\n")
-        self.env["CHECKREPO"] = broken
+    # ---- the push check scans every new commit, and fails closed
+    def test_bad_commit_followed_by_a_cleanup_commit_is_blocked(self):
+        self.git(self.work, "checkout", "-qb", "feature")
+        self.commit({"public/fonts/fa-solid-900.woff2": FAKE_FONT}, "add the payload")
+        self.commit({"public/fonts/fa-solid-900.woff2": "removed\n"}, "clean it up again")       # the tip itself is clean
+        r = self.git(self.work, "push", "origin", "feature")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("PUSH BLOCKED", r.stderr)
+        self.assertIn("(being pushed)", r.stderr)
+        self.assertFalse(self.remote_has("feature"))
+
+    def test_bad_commit_in_an_update_of_an_existing_branch_is_blocked(self):
+        self.commit({"public/fonts/fa-solid-900.woff2": FAKE_FONT}, "payload")
+        self.commit({"public/fonts/fa-solid-900.woff2": "gone\n"}, "cleanup")
+        r = self.git(self.work, "push", "origin", "main")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("PUSH BLOCKED", r.stderr)
+
+    def test_first_push_of_a_new_branch_scans_only_its_new_commits(self):
+        self.git(self.work, "checkout", "-qb", "feature")
+        self.commit({"a.txt": "1\n"}, "one")
+        self.commit({"b.txt": "2\n"}, "two")
+        r = self.git(self.work, "push", "origin", "feature")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.remote_has("feature"))
+
+    def test_first_push_of_a_new_branch_with_a_bad_first_commit_is_blocked(self):
+        self.git(self.work, "checkout", "-qb", "feature")
+        self.commit({"public/fonts/fa-solid-900.woff2": FAKE_FONT}, "payload")
+        self.commit({"public/fonts/fa-solid-900.woff2": "gone\n"}, "cleanup")
+        self.assertNotEqual(self.git(self.work, "push", "origin", "feature").returncode, 0)
+
+    def test_many_commits_are_capped_with_a_notice(self):
+        self.git(self.work, "checkout", "-qb", "feature")
+        for i in range(6):
+            self.commit({"f%d.txt" % i: "x\n"}, "c%d" % i)
+        hooks = os.path.join(self.tmp, "hooks", "dispatch")
+        with open(hooks) as f:
+            text = f.read()
+        with open(hooks, "w") as f:
+            f.write(text.replace("MAX_COMMITS=200", "MAX_COMMITS=3"))
+        r = self.git(self.work, "push", "origin", "feature")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("scanned the newest 3 commits", r.stderr)
+
+    def broken_scanner(self, body):
+        path = os.path.join(self.tmp, "broken.py")
+        with open(path, "w") as f:
+            f.write(body)
+        self.env["CHECKREPO"] = path
+
+    def test_a_scan_that_cannot_finish_blocks_the_push_and_says_how_to_continue(self):
+        self.broken_scanner("import sys\nsys.exit(4)\n")
         self.commit({"README.md": "more\n"}, "more")
         r = self.git(self.work, "push", "origin", "main")
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("NOT checked", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not finish", r.stderr)
+        self.assertIn("ARDVANE_HOOK_FAILOPEN=1", r.stderr)
+        self.assertIn("--no-verify", r.stderr)
+
+    def test_explicit_override_lets_it_through_and_says_nothing_was_scanned(self):
+        self.broken_scanner("import sys\nsys.exit(4)\n")
+        self.env["ARDVANE_HOOK_FAILOPEN"] = "1"
+        self.commit({"README.md": "more\n"}, "more")
+        r = self.git(self.work, "push", "origin", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NOT scanned", r.stderr)
+
+    def test_a_missing_scanner_blocks_even_when_the_variable_points_nowhere(self):
+        self.env["CHECKREPO"] = os.path.join(self.tmp, "nope", "checkrepo.py")
+        self.commit({"README.md": "more\n"}, "more")
+        r = self.git(self.work, "push", "origin", "main")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("scanner is missing", r.stderr)
+        self.env["ARDVANE_HOOK_FAILOPEN"] = "1"
+        self.assertEqual(self.git(self.work, "push", "origin", "main").returncode, 0)
+
+    def test_missing_python_blocks_the_push(self):
+        fake = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fake)
+        for exe in ("python3", "python", "py"):
+            with open(os.path.join(fake, exe), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")               # "Python" that is too old / a store stub
+            os.chmod(os.path.join(fake, exe), 0o755)
+        self.env["PATH"] = fake + os.pathsep + os.environ["PATH"]
+        self.commit({"README.md": "more\n"}, "more")
+        r = self.git(self.work, "push", "origin", "main")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Python 3.8", r.stderr)
+
+    def test_a_scan_that_takes_too_long_is_stopped_and_blocks(self):
+        with open(os.path.join(KIT_SCANNER, "checkrepo.py"), encoding="utf-8") as f:
+            text = f.read()
+        slow = os.path.join(self.tmp, "slow_checkrepo.py")
+        with open(slow, "w", encoding="utf-8") as f:                         # a scanner stuck inside a file
+            f.write(text.replace("    def walk(self):\n", "    def walk(self):\n        import time\n        time.sleep(60)\n", 1))
+        self.env["CHECKREPO"] = slow
+        self.env["ARDVANE_SCAN_SECONDS"] = "2"
+        self.commit({"README.md": "more\n"}, "more")
+        r = self.git(self.work, "push", "origin", "main")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not finish", r.stderr)
+
+    def test_deleting_a_branch_needs_no_scanner(self):
+        self.git(self.work, "push", "-q", "origin", "main:tmp")
+        self.env["CHECKREPO"] = os.path.join(self.tmp, "nope.py")
+        self.assertEqual(self.git(self.work, "push", "origin", ":tmp").returncode, 0)
 
     def test_working_tree_and_index_are_untouched(self):
         with open(os.path.join(self.work, "notes.txt"), "w") as f:
