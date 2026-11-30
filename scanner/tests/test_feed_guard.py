@@ -75,7 +75,8 @@ class Base(unittest.TestCase):
         path = os.path.join(self.tmp, "served.signed")
         with open(path, "wb") as f:
             f.write(blob)
-        return "file://" + path
+        import pathlib
+        return pathlib.Path(path).as_uri()          # file:///C:/... on Windows
 
     def feed_blob(self, sequence=5, valid_until="auto", published=None, **lists):
         data = good(sequence, **lists)
