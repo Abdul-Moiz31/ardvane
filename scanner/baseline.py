@@ -177,7 +177,7 @@ def sourced_files(text):
     """Existing files a shell start-up file loads with `source` / `.` (one level): that is where a payload can hide."""
     found = []
     for ref in SOURCE_RE.findall(text):
-        path = os.path.expandvars(ref.replace("~", HOME, 1) if ref.startswith("~") else ref)
+        path = os.path.normpath(os.path.expandvars(ref.replace("~", HOME, 1) if ref.startswith("~") else ref))
         if os.path.isfile(path) and path not in found:
             found.append(path)
     return found

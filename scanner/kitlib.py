@@ -86,8 +86,10 @@ CHANGES = os.path.join(DEST, "changes.jsonl")
 
 def tilde(path):
     """`path` with the home folder written as ~ and forward slashes, so the same item reads the same on every system."""
-    path = str(path)
-    if path == HOME or path.startswith(HOME + os.sep):
+    if not path:
+        return ""
+    path = os.path.normpath(str(path))
+    if os.path.normcase(path) == os.path.normcase(HOME) or os.path.normcase(path).startswith(os.path.normcase(HOME) + os.sep):
         path = "~" + path[len(HOME):]
     return path.replace("\\", "/") if IS_WIN else path
 

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -92,7 +93,7 @@ class Feed(unittest.TestCase):
         path = os.path.join(self.tmp, "served.signed")
         with open(path, "wb") as f:
             f.write(blob)
-        return "file://" + path
+        return pathlib.Path(path).as_uri()
 
     def test_a_valid_feed_is_accepted(self):
         f = feed.parse(signed(good(hashes=["a" * 64], hosts=["evil-c2.example.net"], ips=["185.220.101.250"],
@@ -142,7 +143,7 @@ class Feed(unittest.TestCase):
             with self.assertRaises(feed.FeedError):
                 feed.update(self.serve(blob))
         with self.assertRaises(feed.FeedError):
-            feed.update("file://" + os.path.join(self.tmp, "missing"))
+            feed.update(pathlib.Path(self.tmp, "missing").as_uri())
         self.assertEqual(feed.cached()["sequence"], 5)
 
     def test_a_changed_cache_file_is_not_used(self):

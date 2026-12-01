@@ -96,8 +96,20 @@ class Result:
         return f"{run} tests" + (f", {skipped} skipped" if skipped else "")
 
 
+TEMP_PREFIXES = ("/tmp", "/var/tmp", "/private/tmp", "/dev/shm")
+
+
+def throwaway_home():
+    """A new empty home folder. Never inside a system temporary folder on Linux: Ardvane treats a program run from one as
+    suspicious, so tests that run a program from their home folder would see one."""
+    base = os.path.realpath(tempfile.gettempdir())
+    if os.name == "posix" and base.startswith(TEMP_PREFIXES):
+        base = os.path.expanduser("~")
+    return os.path.realpath(tempfile.mkdtemp(prefix="ardvane-suite-", dir=base))
+
+
 def run_suite(suite, timeout=SUITE_TIMEOUT):
-    home = os.path.realpath(tempfile.mkdtemp(prefix="ardvane-suite-"))
+    home = throwaway_home()
     started = time.time()
     try:
         r = subprocess.run(suite.argv, cwd=ROOT, env=hermetic_env(home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
