@@ -278,6 +278,25 @@ if [ -n "$PY" ] && [ -f "$DEST/autofix.py" ] && { [ "$fixmode" = "auto" ] || [ "
   fi
 fi
 
+# ---------------------------------------------------------------- 9. changes since your baseline (once you have saved one: `ardvane baseline save`)
+if [ -f "$DEST/baseline/baseline.json" ]; then
+  out "9. Changes since your baseline"
+  n=$danger; nw=$warn; BASE=""; BASEWHY=""
+  if [ -z "$PY" ] || [ ! -f "$DEST/baseline.py" ]; then BASEWHY="Python 3.8 or newer or baseline.py was not found"
+  else
+    berr="$(mktemp 2>/dev/null || echo /dev/null)"
+    BASE="$("$PY" "$DEST/baseline.py" check 2>"$berr")" || { BASEWHY="baseline.py crashed: $(tail -n 1 "$berr" 2>/dev/null | cut -c1-120)"; BASE=""; }
+    [ "$berr" = /dev/null ] || rm -f "$berr"
+  fi
+  if [ -n "$BASEWHY" ]; then chk "Changes since your baseline were NOT checked: $BASEWHY."
+  else
+    while IFS=$'\t' read -r lvl text path group; do
+      case "$lvl" in D) bad "$text" ;; W) chk "$text" ;; I) out "  $text" ;; esac
+    done <<< "$BASE"
+    [ $danger -eq $n ] && [ $warn -eq $nw ] && out "  no changes in what the baseline watches (docs/baseline.md says what that does and does not cover)"
+  fi
+fi
+
 # ---------------------------------------------------------------- verdict
 out ""
 if [ $danger -gt 0 ]; then verdict="ACTION NEEDED — $danger serious finding(s). Don't open affected projects; see docs/after-a-scan/if-danger-found.md"

@@ -3,7 +3,7 @@
 import { api } from './api.js';
 import { h, button, pill, card, busy, empty } from './dom.js';
 import { icon } from './icons.js';
-import { toast, modal, closeModal, showError } from './feedback.js';
+import { toast, modal, closeModal, showError, errorText } from './feedback.js';
 import { fmtTime, plural } from './format.js';
 import { S, rerender, refresh, loadOnce } from './store.js';
 
@@ -113,5 +113,31 @@ export function historyCard() {
 
 /** @param {FixEntry} e */
 async function undo(e) {
-  try { await applyResult(await api('/api/fix/undo', { id: e.id })); toast(`Undone: ${e.title}`); } catch (err) { showError(err); }
+  try { await applyResult(await api('/api/fix/undo', { id: e.id })); toast(`Undone: ${e.title}`); } catch (err) {
+    if (err && /** @type {{needsForce?: boolean}} */ (err).needsForce) confirmForcedUndo(e, errorText(err)); else showError(err);
+  }
+}
+
+const FORCE_WORD = 'overwrite';
+
+/** Undo was refused because it could overwrite the file. Say exactly what forcing does, and ask for the word typed. @param {FixEntry} e @param {string} why */
+function confirmForcedUndo(e, why) {
+  const field = /** @type {HTMLInputElement} */ (h('input', { type: 'text', 'aria-label': 'Confirmation word', placeholder: FORCE_WORD, autocomplete: 'off', spellcheck: 'false' }));
+  const go = button('Overwrite the file', () => busy(go, async () => {
+    try {
+      const r = await api('/api/fix/undo', { id: e.id, force: true, confirm: field.value.trim() });
+      closeModal();
+      await applyResult(r);
+      toast(`Undone, file overwritten: ${e.title}`);
+    } catch (err) { closeModal(); showError(err); }
+  }), 'btn-danger-solid', 'refresh', { disabled: '' });
+  field.addEventListener('input', () => { /** @type {HTMLButtonElement} */ (go).disabled = field.value.trim() !== FORCE_WORD; });
+  modal(`Undo "${e.title}" and overwrite the file?`, [
+    h('p', { text: why }),
+    h('p', { class: 'strong', text: 'If you go on:' }),
+    h('ul', { class: 'change-list' },
+      h('li', { text: 'The file as it is now is replaced by the copy Ardvane saved before the fix. Anything in it that was not in that copy is lost.' }),
+      h('li', { text: 'This can\'t be undone. The saved copy stays in ~/.checkrepo/quarantine, so you can still read it.' })),
+    h('div', { class: 'field' }, h('label', { text: `Type ${FORCE_WORD} to confirm` }), field)],
+    [button('Cancel', () => closeModal(), 'btn-ghost'), go]);
 }

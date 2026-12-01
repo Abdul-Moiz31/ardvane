@@ -11,6 +11,24 @@ Thank you for helping other developers stay safe.
 - **Missed detections** — describe the technique and link the research. **Never upload real malware** — describe it,
   or share a hash and a public reference.
 
+## Running the tests
+
+One command runs every suite (the scanner's own detection self-test, every `scanner/tests/test_*.py` and
+`app/tests/test_*.py`, the detection-feed source check, the CHANGELOG check and a Python 3.8 syntax-level check) on macOS,
+Linux and Windows, shows every failure in one run and exits non-zero if anything failed:
+
+```
+python run_all.py                 # everything
+python run_all.py --list          # the suites
+python run_all.py -k hooks -k feed        # suites whose name contains these words
+python run_all.py --only scanner/autofix  # exact names
+```
+
+Each suite runs in its own process in a throw-away home folder with no git configuration and no network, so your real
+`~/.checkrepo`, git settings and signing keys are never touched. A new `test_*.py` in either tests folder is picked up
+automatically. A single file still runs on its own: `python scanner/tests/test_autofix.py`. CI runs exactly
+`python run_all.py` on all three systems.
+
 ## Rules for changes to the scanner
 
 1. Every new rule needs a **must-catch** case and at least one **must-stay-quiet** case in `scanner/tests/run_tests.py`.
@@ -36,8 +54,12 @@ Releases are automatic. In a pull request, raise `VERSION` in `app/backend/confi
 fixes, `0.2.0` for new features) and add a `## <version>` section to `CHANGELOG.md`. CI fails if the version has no
 notes. When the pull request is merged and the tests pass on `main`, `.github/workflows/release.yml` tags the commit
 `v<version>`, publishes the release with those notes and uploads the package to PyPI (`pipx install ardvane`); the
-Homebrew tap ([abdul-moiz31/homebrew-ardvane](https://github.com/Abdul-Moiz31/homebrew-ardvane)) picks the release up by
-itself within a few hours. Merges that don't change the version publish nothing.
+Homebrew tap ([abdul-moiz31/homebrew-ardvane](https://github.com/Abdul-Moiz31/homebrew-ardvane)) pulls the release in
+itself: its `update` workflow runs every 4 hours, accepts a release only if the source archive's build provenance was signed
+by this repository's release workflow on `main`, installs the new formula on a macOS runner and commits it only when that
+works (so `brew upgrade` can lag a release by up to about 4 hours, more if GitHub delays scheduled runs; run the tap's
+`update` workflow by hand to skip the wait). Nothing in this repository holds a token for the tap. Merges that don't
+change the version publish nothing.
 
 ## Reporting a problem in the kit itself
 

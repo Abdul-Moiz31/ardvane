@@ -19,6 +19,8 @@ Usage:
   checkrepo --quiet [folder]         print only when something is found (used by git hooks)
   checkrepo --json [folder]          machine-readable output
   checkrepo --summary [folder]       one line for scripts: "<exit code> <first findings>" (4 if the scan failed)
+  checkrepo --format sarif [folder]  SARIF 2.1.0 on stdout, for GitHub code scanning and other tools (--format json = --json)
+  checkrepo --sarif FILE [folder]    also write the SARIF log to FILE (the normal output is unchanged)
   checkrepo --include-deps [folder]  also scan node_modules (slow; for deep audits)
   checkrepo --all-files [folder]     scan every file but .git, whatever its folder (used by safe clone)
   checkrepo --max-seconds=N [folder] stop for good after N seconds (exit 4: not finished, never clean); the git hooks,
@@ -280,7 +282,7 @@ if FEED:
 # ---------------------------------------------------------------- file classes
 # Ardvane's own records: to-do and fix history quote the findings (including malware strings), quarantine and history backups
 # hold the malware on purpose, reports describe it. They are evidence, not code, so scanning a parent folder never reports them.
-OWN_DATA_DIRS = {"quarantine", "history", "reports", "scans", "launch"}
+OWN_DATA_DIRS = {"quarantine", "history", "reports", "scans", "launch", "baseline"}
 OWN_DATA_FILES = {"tasks.json", "fixes.json", "dashboard.json", "settings.json", "update.json", "github-audit.json", "github-seen.json", "github-rulesets.json", "changes.jsonl",
                   "osv-cache.json", "extensions-seen.txt", "fingerprints.txt", "malware-paths.txt", "indicators.signed",
                   "github-issues.json", "feed-floor.json", "daily-status.json"}
@@ -1718,7 +1720,50 @@ def seconds_from(value):
         return None
 
 
-def supervise(argv, seconds, root, as_json, as_summary):
+class Output:
+    """How the result is printed: the options that choose a format."""
+
+    def __init__(self, argv):
+        self.fmt, _ = take_option(argv, "--format")
+        self.sarif_file, _ = take_option(argv, "--sarif")
+        self.json = "--json" in argv or self.fmt == "json"
+        self.sarif = self.fmt == "sarif"
+        self.summary = "--summary" in argv
+        self.quiet = "--quiet" in argv
+
+
+def sarif_log(s, code, error=""):
+    import sarif
+    return sarif.build(s.findings if s else [], VERSION, code, error, not_scanned_json(s) if s else None)
+
+
+def write_sarif(out, log):
+    """Print and/or save a SARIF log the way the options ask."""
+    import sarif
+    text = sarif.dumps(log)
+    if out.sarif_file:
+        with open(out.sarif_file, "w", encoding="utf-8") as f:
+            f.write(text)
+    if out.sarif:
+        sys.stdout.write(text)
+
+
+def failed(root, msg, out):
+    """A scan that could not finish (exit 4): said in the chosen format, never clean and never malware."""
+    if out.sarif or out.sarif_file:
+        write_sarif(out, sarif_log(None, EXIT_ERROR, msg))
+        if out.sarif:
+            return EXIT_ERROR
+    if out.json:
+        print(json.dumps({"root": root, "exit": EXIT_ERROR, "error": msg, "findings": []}))
+    elif out.summary:
+        print(summary(EXIT_ERROR, [], msg))
+    else:
+        print(msg, file=sys.stderr)
+    return EXIT_ERROR
+
+
+def supervise(argv, seconds, root, out):
     """Run this scanner again as a child process and stop it for good after `seconds`. A pattern running inside Python's
     regex engine can't be interrupted from the same process (not by a thread, not by a signal), so a file built to stall
     scanners is only stopped from outside. A timeout is exit 4, 'could not finish': never clean, never malware."""
@@ -1748,13 +1793,7 @@ def supervise(argv, seconds, root, as_json, as_summary):
                 except OSError:
                     child.kill()
                 child.wait()
-    if as_json:
-        print(json.dumps({"root": root, "exit": EXIT_ERROR, "error": msg, "findings": []}))
-    elif as_summary:
-        print(summary(EXIT_ERROR, [], msg))
-    else:
-        print(msg, file=sys.stderr)
-    return EXIT_ERROR
+    return failed(root, msg, out)
 
 
 def verdict_of(s):
@@ -1851,29 +1890,34 @@ def main(argv):
             pass
     given, argv = take_option(argv, "--max-seconds")
     limit = seconds_from(given if given is not None else os.environ.get("ARDVANE_MAX_SECONDS"))
-    quiet = "--quiet" in argv
-    as_json = "--json" in argv
-    as_summary = "--summary" in argv
-    args = [a for a in argv if not a.startswith("--")]
+    out = Output(argv)
+    positional = take_option(take_option(argv, "--format")[1], "--sarif")[1]
+    args = [a for a in positional if not a.startswith("--")]
     root = os.path.abspath(args[0] if args else ".")
     if not os.path.isdir(root):
         print(f"checkrepo: '{root}' is not a folder", file=sys.stderr)
         return EXIT_USAGE
+    if out.fmt not in (None, "json", "sarif"):
+        print("checkrepo: --format is json or sarif", file=sys.stderr)
+        return EXIT_USAGE
     if limit:
-        return supervise(argv, limit, root, as_json, as_summary)
+        return supervise(argv, limit, root, out)
     if "--each" in argv:
-        return scan_each(root, quiet, as_json, as_summary, argv)
+        if out.sarif or out.sarif_file:
+            print("checkrepo: --each can't write SARIF (one log describes one folder)", file=sys.stderr)
+            return EXIT_USAGE
+        return scan_each(root, out.quiet, out.json, out.summary, argv)
     try:
         s = Scan(root, "--include-deps" in argv, "--all-files" in argv)
         s.walk()
     except Exception as e:     # a scanner bug must never look like "clean" (0) or "malware found" (1)
-        msg = f"checkrepo: the scan could not finish ({e.__class__.__name__}: {e})"
-        if as_json:
-            print(json.dumps({"root": root, "exit": EXIT_ERROR, "error": msg, "findings": []}))
-        else:
-            print(summary(EXIT_ERROR, [], msg) if as_summary else msg, file=sys.stdout if as_summary else sys.stderr)
-        return EXIT_ERROR
-    return emit(root, s, quiet, as_json, as_summary)
+        return failed(root, f"checkrepo: the scan could not finish ({e.__class__.__name__}: {e})", out)
+    if out.sarif or out.sarif_file:
+        code = verdict_of(s)[2]
+        write_sarif(out, sarif_log(s, code))
+        if out.sarif:
+            return code
+    return emit(root, s, out.quiet, out.json, out.summary)
 
 
 if __name__ == "__main__":

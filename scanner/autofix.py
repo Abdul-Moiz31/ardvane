@@ -884,15 +884,44 @@ def _checked_backup(path):
     return path
 
 
+class NeedsForce(ValueError):
+    """Undo was refused only because it could overwrite the file's current content: the fix history does not say what the file
+    looked like after the fix (made by an older version), or the person changed the file since. Undo with force=True overwrites it."""
+
+
+def _changed_since(path, expected, backup):
+    """Why undoing onto `path` could lose something (a sentence), or None when the file is exactly what the fix left."""
+    if not expected:
+        return ("This fix was made by an older version that did not note what the file looked like, so undo can't tell "
+                f"whether you changed it since. Copy: {backup or 'the backup in ~/.checkrepo/quarantine'}")
+    if os.path.lexists(path) and (os.path.islink(path) or _sha256_file(path) != expected):
+        return f"You changed this file after the fix, so undo would lose your changes. Copy: {backup or 'no backup was made'}"
+    return None
+
+
 def _unchanged(path, expected, backup, force):
     """Refuse to overwrite a file the person edited after the fix (unless forced)."""
-    if force:
-        return
-    if not expected:
-        raise ValueError("This fix was made by an older version that did not note what the file looked like, so undo can't tell "
-                         f"whether you changed it since. Copy: {backup or 'the backup in ~/.checkrepo/quarantine'}")
-    if os.path.lexists(path) and (os.path.islink(path) or _sha256_file(path) != expected):
-        raise ValueError(f"You changed this file after the fix, so undo would lose your changes. Copy: {backup or 'no backup was made'}")
+    why = None if force else _changed_since(path, expected, backup)
+    if why:
+        raise NeedsForce(why)
+
+
+def _file_fix_target(entry):
+    """(path, expected hash, backup) a file-restoring fix (clean-file, editor) would overwrite on undo; None for other kinds."""
+    u = entry.get("undo")
+    if entry.get("kind") not in ("clean-file", "editor") or not isinstance(u, dict):
+        return None
+    return _checked_original(u.get("path")), u.get("after_sha256"), (_checked_backup(u["backup"]) if u.get("backup") else None)
+
+
+def needs_force(entry_id):
+    """True when undo of this history entry would be refused only because it could overwrite the file (see NeedsForce)."""
+    with _Lock():
+        entry = next((e for e in _history() if isinstance(e, dict) and e.get("id") == entry_id), None)
+        if entry is None or not entry.get("ok") or entry.get("undone_at") or not entry.get("undoable"):
+            raise LookupError("this fix can't be undone")
+        target = _file_fix_target(entry)
+        return bool(target) and _changed_since(*target) is not None
 
 
 def undo(entry_id, force=False):

@@ -29,6 +29,8 @@ The dashboard closes itself about 20 minutes after you close the page. While a t
 | **Scan** | Full or quick scan; your whole home folder or only your project folders; optionally your GitHub account and the repositories you listed. Live progress, then the results grouped by check, with *Show in Finder / Explorer* and *What to do* buttons. Mark harmless warnings as yours to hide them next time. |
 | **GitHub** | Block force pushes: one click adds a ruleset to each repository the last GitHub check found open (undo any time). Tell the owner: for a repository shared with you that carries malware, scan it and get the report its owner needs, to copy, save or open as an issue. Needs the GitHub CLI signed in. |
 | **Secrets** | Credentials in plain text files (AWS, GitHub CLI, npm, Docker, git, PyPI, Kubernetes, Google Cloud) with how long ago each file changed and the steps to move off it. Ardvane never shows a secret and never edits these files. |
+| **What changed** | Saves a baseline of the start-up items, shell start-up files, git settings and AI-tool settings on this computer, then lists what was added, removed or changed since, worst first, each with a plain explanation and the day it was first noticed. Accepting changes needs a confirmation and only accepts the changes you were shown. [What it watches and what it cannot do](baseline.md) |
+| **Auto-run** | Everything that can run code by itself in your AI-tool and editor settings, and in a project folder you choose (from your Settings folders): what it is, where, when it runs, why it matters and the scanner's verdict. [Details](auto-run.md) |
 | **Protection** | Open a coding test safely (scan it, then open it in a throwaway Docker or Podman container that shares none of your files). Turn on the git hooks, safe clone, safe install, npm and editor hardening. You see the exact changes before anything happens, and **Remove protection** undoes all of it. |
 | **Reports** | Every daily check and scan, with a 90-day chart. |
 | **Learn** | All the guides from `docs/`, readable offline. |
@@ -98,7 +100,10 @@ How it stays safe:
   are made non-executable. They are kept as evidence and can be restored. Stopping a process cannot be undone, and an
   undo of an editor setting can remove a settings file that did not exist before the fix.
 - **Almost everything can be undone** from **Protection → Fix history**, except stopping a process. Undo refuses to
-  overwrite a file you have edited since the fix.
+  overwrite a file you have edited since the fix, and for fixes made by an older version (which did not record what the
+  file looked like) it cannot tell. In both cases the dashboard explains what would be lost and offers **Overwrite the
+  file**, which needs you to type the word `overwrite`. The saved copy stays in `~/.checkrepo/quarantine`; the
+  overwrite itself can't be undone and is listed in `ardvane log`.
 - **Fixes only act on what the fixer detects itself**: a fixed list of known malware paths, exact malware file names,
   the settings the kit manages, and project folders that `checkrepo` still flags at the moment of the fix. Paths are
   never taken from text inside a scanned file. A symlink is moved as a link, never followed. Protected places

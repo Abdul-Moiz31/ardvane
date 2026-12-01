@@ -68,7 +68,7 @@ if ($policy -in @('Undefined', 'Restricted', 'AllSigned') -and (Get-ExecutionPol
 Do-It 'copy scanner, hooks and safe-clone into %USERPROFILE%\.checkrepo' {
     New-Item -ItemType Directory -Force -Path "$Dest\bin", "$Dest\hooks" | Out-Null
     Copy-Item "$Scanner\checkrepo.py" "$Dest\checkrepo.py" -Force
-    foreach ($f in 'kitlib.py', 'github_check.py', 'autofix.py', 'feed.py', 'ed25519.py', 'safeinstall.py', 'github_protect.py', 'hostcheck.py') { Copy-Item "$Scanner\$f" "$Dest\$f" -Force }   # helpers, GitHub check, fixer, signed detection feed, safe install
+    foreach ($f in 'kitlib.py', 'github_check.py', 'autofix.py', 'feed.py', 'ed25519.py', 'safeinstall.py', 'github_protect.py', 'hostcheck.py', 'baseline.py', 'surface.py', 'workflow_audit.py', 'sarif.py') { Copy-Item "$Scanner\$f" "$Dest\$f" -Force }   # helpers, GitHub check, fixer, signed detection feed, safe install
     Copy-Item "$Scanner\lists\malware-paths.txt" "$Dest\malware-paths.txt" -Force
     foreach ($f in 'popular-npm.txt', 'popular-pypi.txt') { Copy-Item "$Scanner\lists\$f" "$Dest\$f" -Force }   # what lookalike package names imitate
     Copy-Item "$Scanner\safeclone\git-safeclone" "$Dest\bin\git-safeclone" -Force

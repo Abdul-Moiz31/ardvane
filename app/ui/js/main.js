@@ -16,9 +16,11 @@ import { renderTodo } from './pages/todo.js';
 import { renderHistory } from './pages/history.js';
 import { renderGithub } from './pages/github.js';
 import { renderSecrets } from './pages/secrets.js';
+import { renderChanges } from './pages/changes.js';
+import { renderAutorun } from './pages/autorun.js';
 
 /** @type {Record<string, (sub: string) => (Node|null)[]>} */
-const PAGES = { overview: renderOverview, todo: renderTodo, scan: renderScan, history: renderHistory, github: renderGithub, secrets: renderSecrets, protection: renderProtection, reports: renderReports, learn: renderLearn, settings: renderSettings };
+const PAGES = { overview: renderOverview, todo: renderTodo, scan: renderScan, history: renderHistory, github: renderGithub, secrets: renderSecrets, changes: renderChanges, autorun: renderAutorun, protection: renderProtection, reports: renderReports, learn: renderLearn, settings: renderSettings };
 
 function route() {
   const [page, ...rest] = (location.hash || '#overview').slice(1).split('/');

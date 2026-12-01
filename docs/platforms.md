@@ -14,13 +14,16 @@ what you get, so you know what is and is not being checked on yours.
 | **Scan: editor settings and extensions** | yes: VS Code, Cursor, Windsurf, and known-bad extensions | partly: VS Code and Cursor settings; known-bad extensions | partly: editor settings; extensions are listed, not checked against known-bad ones |
 | **Scan: AI-agent settings** (Claude Code, Cursor, Gemini, Windsurf, Claude Desktop) | yes | partly: assumes `~/.config` | no |
 | **Scan: plain-text secrets** | yes | partly: found by the scan, not by the daily check | no (the dashboard's Secrets page still works) |
+| **What changed** (a baseline of start-up items, shell files, git settings and AI-tool settings: [baseline](baseline.md)) | yes: LaunchAgents and LaunchDaemons, cron | partly: systemd user units, autostart, cron | partly, new: Run keys, Startup folder, scheduled tasks. Tested against stand-ins, not yet on real Windows machines |
+| **Auto-run report** (what a folder or your AI-tool settings can run by itself: [auto-run](auto-run.md)) | yes | yes | yes: AI-tool settings are read from `%APPDATA%` |
 | **Daily check (a scheduled job)** | yes: launchd, through the Ardvane app | **no**: nothing is scheduled. The dashboard shows a cron line that runs a quick scan, which is a smaller check | yes: Task Scheduler, only while you are signed in |
 | **Daily check: machine checks** (the extra checks listed above) | yes | no | partly: a shorter set; the report says what it did not check |
+| **Daily check: changes since your baseline** | yes, once you have saved a baseline | no daily check; run `ardvane baseline diff` | yes, once you have saved a baseline |
 | **Git hooks** (warn after clone, pull and checkout; block a push) | yes | yes | yes (through the bash that comes with Git for Windows) |
 | **Safe clone** (check a repository before its files are written) | yes: zsh, bash | yes: bash, zsh | yes: PowerShell, Git Bash |
 | **Safe install** (`npm`, `pnpm`, `yarn`, `bun`, `pip`) | yes: zsh, bash | yes: bash, zsh | yes: PowerShell, Git Bash |
 | **Open safely (sandbox)** | yes: Docker, OrbStack, Colima or Podman | yes: Docker or Podman | yes: Docker Desktop |
-| **GitHub tools** (account audit, scan repositories, block force pushes, tell the owner) | yes, with the GitHub CLI | yes, with the GitHub CLI | yes, with the GitHub CLI |
+| **GitHub tools** (account audit, workflow audit, scan repositories, block force pushes, tell the owner) | yes, with the GitHub CLI | yes, with the GitHub CLI | yes, with the GitHub CLI |
 | **App icon** | yes: Applications folder | yes: applications menu | yes: Start menu |
 
 Things that are the same everywhere: the scan only reads files, the detection list is checked the same way, and the

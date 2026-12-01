@@ -187,6 +187,23 @@ if ($py -and ($fixMode -eq 'auto' -or $fixMode -eq 'all') -and (Test-Path "$Dest
     }
 }
 
+# 9. changes since your baseline (once you have saved one: `ardvane baseline save`)
+if (Test-Path "$Dest\baseline\baseline.json") {
+    Add-Line '9. Changes since your baseline'; $n = $script:danger; $nw = $script:warn
+    if (-not $py -or -not (Test-Path "$Dest\baseline.py")) { Chk 'Changes since your baseline were NOT checked: Python 3.8 or newer or baseline.py was not found.' }
+    else {
+        $base = @(Invoke-Native { & $py.Exe @($py.Args) "$Dest\baseline.py" check 2>$null })
+        if ($LASTEXITCODE -ne 0) { Chk 'Changes since your baseline were NOT checked: baseline.py failed.' }
+        else {
+            foreach ($l in $base) {
+                $p = "$l" -split "`t"
+                if ($p[0] -eq 'D') { Bad $p[1] } elseif ($p[0] -eq 'W') { Chk $p[1] } elseif ($p[0] -eq 'I') { Add-Line "  $($p[1])" }
+            }
+            if ($script:danger -eq $n -and $script:warn -eq $nw) { Add-Line '  no changes in what the baseline watches (docs\baseline.md says what that does and does not cover)' }
+        }
+    }
+}
+
 # verdict
 if ($script:danger -gt 0) { $verdict = "ACTION NEEDED - $($script:danger) serious finding(s). Don't open affected projects; see docs\after-a-scan\if-danger-found.md" }
 elseif ($script:warn -gt 0) { $verdict = "Clean, $($script:warn) item(s) worth a look" }

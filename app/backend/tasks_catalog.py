@@ -266,6 +266,13 @@ FINDING_RULES.insert(0, {
     "steps": [("If you didn't change it yourself, treat this as an infection and start the recovery checklist", GUIDE + "if-danger-found.md"),
               ("Turn protection on again", "#protection"), ("Run a full scan", "#scan")]})
 
+FINDING_RULES.insert(0, {
+    "match": re.compile(r"since your baseline|against the baseline|your baseline", re.I), "level": "",
+    "title": "Look at what changed since your baseline", "detail": "Something that starts by itself on this computer was added or changed after you saved your baseline.",
+    "steps": [("Open What changed and read each item: it says what it is and why it matters", "#changes"),
+              ("If you made the change or installed the program, accept it there so it stops being reported", "#changes"),
+              ("If you did not, treat it as an infection and follow the recovery guide", GUIDE + "if-danger-found.md")]})
+
 DEFAULT_RULES = {
     "danger": {"title": "Act on this finding", "detail": "The scan found specific evidence of malware.",
                "steps": [("Follow the recovery guide, starting with cutting off access", GUIDE + "if-danger-found.md"),

@@ -54,9 +54,10 @@ MAX_DRAIN = 1024 * 1024
 
 
 class ApiError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, **extra):
         super().__init__(message)
         self.code = code
+        self.extra = extra                  # more fields for the JSON error body (the page reads them)
 
 
 # ---------------------------------------------------------------------------------------------- API handlers
@@ -184,11 +185,24 @@ def post_fix(b):
     return {"entry": entry, "fixes": fixes.overview(infected_projects())}
 
 
+FORCE_UNDO_WORD = "overwrite"      # typed in the page before a forced undo
+
+
 def post_unfix(b):
+    """Undo a fix. Undo refuses to overwrite a file it can't prove is still as the fix left it; `force` (with the word typed
+    again) overwrites it anyway, and only for a fix that was refused for exactly that reason."""
+    entry_id, force = str(b.get("id", "")), b.get("force") is True
     try:
-        entry = fixes.undo(str(b.get("id", "")))
+        if force:
+            if b.get("confirm") != FORCE_UNDO_WORD:
+                raise ApiError(400, f"type {FORCE_UNDO_WORD} to confirm")
+            if not fixes.needs_force(entry_id):
+                raise ApiError(409, "this fix can be undone normally: nothing needs to be forced")
+        entry = fixes.undo(entry_id, force=force)
     except (LookupError, ValueError, OSError) as e:
-        raise ApiError(409, str(e))
+        raise ApiError(409, str(e), needs_force=fixes.refused_for_overwrite(e))
+    if force:
+        _log("Fix undone, overwriting the file", entry["title"], "you confirmed overwriting it; the backup stays in the quarantine folder")
     status.invalidate()
     return {"entry": entry, "fixes": fixes.overview(infected_projects())}
 
@@ -454,6 +468,12 @@ def get_github_branches(q):
             "protected": [dict(repo=k, **v) for k, v in gp.protected().items()]}
 
 
+def get_github_workflows(q):
+    """What the last GitHub audit found in the workflows of repositories you own (read-only; nothing is changed)."""
+    login = _gh_login()
+    return {"gh": bool(login), **kit.module("github_check").workflow_state(login)}
+
+
 def post_github_branches(b):
     """Block force pushes on repositories the audit listed (or take Ardvane's ruleset off). Only listed repositories are accepted."""
     gp = _protect_module()
@@ -538,6 +558,58 @@ def post_sandbox(b):
     return {"launched": True, "command": shown, "kind": kind}
 
 
+def _scanner_json(script, args, ok_codes, timeout=120):
+    """Run one of the kit's scanner scripts with --json and return its JSON. A script that fails (or prints nothing readable)
+    is an error, never an empty result: 'nothing found' must only ever mean the script ran and found nothing."""
+    code, out = run([python_exe(), os.path.join(KIT, "scanner", script), *args], timeout=timeout, env=kit_env())
+    line = next((l for l in out.splitlines() if l.startswith("{")), "")
+    try:
+        data = json.loads(line)
+    except ValueError:
+        raise ApiError(502, f"{script} could not finish" + (": " + out.strip().splitlines()[-1][:200] if out.strip() else ""))
+    if code not in ok_codes:
+        raise ApiError(502, data.get("error") or f"{script} could not finish (exit {code})")
+    return data
+
+
+def get_baseline(q):
+    """The saved baseline's status and what changed since (see scanner/baseline.py)."""
+    status = _scanner_json("baseline.py", ["status", "--json"], (0,))
+    if not status["exists"]:
+        return {"status": status, "changes": None, "counts": None}
+    return _scanner_json("baseline.py", ["diff", "--json"], (0, 1, 2))
+
+
+def post_baseline(b):
+    """Save the first baseline, or accept what changed. Accepting needs the number of changes the person was shown, so changes
+    that appeared in the meantime are never accepted unseen."""
+    action = b.get("action")
+    if action not in ("save", "update"):
+        raise ApiError(400, "bad action")
+    if action == "update":
+        expect = b.get("expect")
+        shown = len(get_baseline({})["changes"] or [])
+        if isinstance(expect, bool) or not isinstance(expect, int) or expect != shown:
+            raise ApiError(409, "the changes are not the ones you were shown: look at the list again")
+    result = _long_action(lambda: run([python_exe(), os.path.join(KIT, "scanner", "baseline.py"), "save"] + (["--update"] if action == "update" else []),
+                                      timeout=120, env=kit_env()))
+    if not result["ok"]:
+        raise ApiError(409, result["output"] or "the baseline was not saved")
+    return get_baseline({})
+
+
+def get_surface(q):
+    """What can run by itself: in one of your scanned project folders, or (no path) in your own AI-tool and editor settings."""
+    path = q.get("path", "")
+    if not path:
+        return _scanner_json("surface.py", ["--user", "--json"], (0, 1, 2))
+    folders = [os.path.realpath(settings.folder_path(f)) for f in settings.load_folders()[0]]
+    real = os.path.realpath(os.path.expanduser(path))
+    if not os.path.isdir(real) or not any(real == f or real.startswith(f + os.sep) for f in folders):
+        raise ApiError(400, "choose a folder inside one of the project folders in Settings")
+    return _scanner_json("surface.py", [real, "--json"], (0, 1, 2))
+
+
 def get_secrets(q):
     return kit.module("credaudit").audit()
 
@@ -571,15 +643,15 @@ def post_quit(b):
 GET_ROUTES = {"/api/ping": lambda q: {"ok": True}, "/api/state": get_state, "/api/scan": get_scan, "/api/reports": get_reports,
               "/api/report": get_report, "/api/tasks": get_tasks, "/api/fixes": get_fixes, "/api/docs": get_docs, "/api/doc": get_doc, "/api/preview-install": get_preview, "/api/update": get_update, "/api/history": get_history,
               "/api/github/repos": get_github_repos, "/api/github/login": get_github_login,
-              "/api/github/branches": get_github_branches, "/api/github/report": get_github_report, "/api/sandbox": get_sandbox,
-              "/api/secrets": get_secrets}
+              "/api/github/branches": get_github_branches, "/api/github/workflows": get_github_workflows, "/api/github/report": get_github_report, "/api/sandbox": get_sandbox,
+              "/api/secrets": get_secrets, "/api/baseline": get_baseline, "/api/surface": get_surface}
 POST_ROUTES = {"/api/ping": lambda b: {"ok": True}, "/api/scan": post_scan, "/api/scan/cancel": post_cancel,
                "/api/reveal": post_reveal, "/api/dismiss": post_dismiss, "/api/task": post_task, "/api/incident": post_incident, "/api/fix": post_fix, "/api/fix/undo": post_unfix, "/api/pick-folder": post_pick_folder, "/api/feed/update": post_feed_update, "/api/settings": post_settings,
                "/api/protect": post_protect, "/api/routine": post_routine, "/api/launcher": post_launcher, "/api/quit": post_quit,
                "/api/update/check": post_update_check, "/api/update/apply": post_update_apply,
                "/api/history": post_history, "/api/history/cancel": post_history_cancel, "/api/daily/run-now": post_daily_now, "/api/github/enable": post_github_enable,
                "/api/github/branches": post_github_branches, "/api/github/report": post_github_report,
-               "/api/github/issue": post_github_issue, "/api/sandbox": post_sandbox}
+               "/api/github/issue": post_github_issue, "/api/sandbox": post_sandbox, "/api/baseline": post_baseline}
 
 
 # ---------------------------------------------------------------------------------------------- HTTP plumbing
@@ -611,8 +683,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _error(self, code, message):
-        self._send(code, {"error": message})
+    def _error(self, code, message, **extra):
+        self._send(code, {"error": message, **extra})
 
     def _static(self, path):
         rel = "index.html" if path == "/" else path.lstrip("/")
@@ -637,7 +709,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             return self._send(200, fn(arg))
         except ApiError as e:
-            return self._error(e.code, str(e))
+            return self._error(e.code, str(e), **e.extra)
         except Exception as e:          # never send a traceback; a short message is enough
             return self._error(500, f"{e.__class__.__name__}: {e}"[:300])
 

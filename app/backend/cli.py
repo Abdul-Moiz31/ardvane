@@ -23,7 +23,10 @@ USAGE = f"""{APP_NAME} {VERSION}: protection against malware that spreads throug
   {PROG}                             open the dashboard (add --no-browser to print its address instead)
   {PROG} scan [--quick] [FOLDER ...]  read-only scan of this computer and your projects
   {PROG} check [FOLDER]               scan one folder before you open it: a download, a coding test, a colleague's repo
+                                       add --sarif FILE (or --format sarif) for code scanning's SARIF format
   {PROG} check-github REPO ...        scan every branch of GitHub repositories (owner/name or link) without cloning them
+  {PROG} surface [FOLDER | --user]    everything in a folder, or in your AI-tool settings, that can run code by itself
+  {PROG} baseline save|diff|status    remember what starts by itself on this computer, then see what changed since
   {PROG} update-detections            download the latest signed detection list now (scans and the daily check do this)
   {PROG} protect [--dry-run]          turn on protection: git hooks, safe clone, npm and editor hardening
   {PROG} unprotect                    remove protection and restore your previous settings
@@ -159,6 +162,8 @@ COMMANDS = {
     "scan": lambda a: _call(actions.scan_command("--quick" in a, [x for x in a if x != "--quick"])),
     "check": lambda a: _scanner("checkrepo.py", a),
     "check-github": lambda a: _check_github(a),
+    "surface": lambda a: _scanner("surface.py", a),
+    "baseline": lambda a: _scanner("baseline.py", a or ["status"]),
     "update-detections": lambda a: _scanner("feed.py", ["update"]),
     "protect": lambda a: _logged(_call(actions.installer_command("install", "--dry-run" in a)), "--dry-run" not in a, "Protection: turned on"),
     "unprotect": lambda a: _logged(_call(actions.installer_command("uninstall")), True, "Protection: turned off"),

@@ -35,6 +35,11 @@ export async function api(path, body) {
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty body */ }
   if (res.status === 403) throw new Error('This tab has no access key. Open the dashboard again from its app icon.');
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    /** @type {Error & {needsForce?: boolean}} */
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.needsForce = data.needs_force === true;     // a refused undo that could be forced (see fixes.js)
+    throw err;
+  }
   return data;
 }

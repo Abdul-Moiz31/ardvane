@@ -23,6 +23,11 @@ inputs:
   token:
     description: Token for the GitHub API (all-branches mode). The default token reads this repository only.
     default: ${{ github.token }}
+  sarif:
+    description: >-
+      `checkout` mode only. Also write the findings as a SARIF 2.1.0 file (the `sarif-file` output) that a later
+      `github/codeql-action/upload-sarif` step can send to code scanning. Needs `security-events: write` in that step.
+    default: "false"
   update-detections:
     description: Fetch Ardvane's signed detection list first (`true`), or use the built-in detections only (`false`).
     default: "true"
@@ -34,6 +39,9 @@ outputs:
   warnings:
     description: Number of findings worth a look.
     value: ${{ steps.scan.outputs.warnings }}
+  sarif-file:
+    description: Path of the SARIF file, when `sarif` is `true`.
+    value: ${{ steps.scan.outputs.sarif-file }}
 
 runs:
   using: composite
@@ -47,6 +55,7 @@ runs:
         ARDVANE_FAIL_ON: ${{ inputs.fail-on }}
         ARDVANE_REPOS: ${{ inputs.repositories }}
         ARDVANE_UPDATE: ${{ inputs.update-detections }}
+        ARDVANE_SARIF: ${{ inputs.sarif }}
         GH_TOKEN: ${{ inputs.token }}
       run: |
         py="$(command -v python3 || command -v python)" || { echo "::error title=Ardvane::Python 3.8+ is needed on the runner"; exit 2; }
