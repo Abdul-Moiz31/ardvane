@@ -3,6 +3,49 @@
 Each version's section becomes its GitHub release notes automatically. To release, raise `VERSION` in
 `app/backend/config.py`, add a section here, and merge the pull request.
 
+## 0.15.0
+
+**What changed since last time, what can run by itself, and a workflow audit: the trust surface, written down.**
+
+- **What changed (baseline).** `ardvane baseline save` remembers the places where code starts by itself: start-up items
+  (macOS LaunchAgents, LaunchDaemons and cron; Linux systemd user units, autostart and cron; Windows Run keys, the
+  Startup folder and scheduled tasks), shell start-up files and the files they `source`, the git settings that run a
+  program, and your AI-tool settings, hooks, MCP servers and prompt folders. `ardvane baseline diff` lists what was
+  added, removed or changed, worst first, each with a plain explanation, and the daily check and the new **What
+  changed** page show it too. The first baseline is "trusted as of now, not proven clean"; a diff never says the computer
+  is safe; `save` never overwrites quietly (`save --update` shows how many changes you accepted and keeps the old
+  baseline); an old baseline says so; a part that could not be read is "not checked", never "removed"; the stored file
+  holds fingerprints and one-line descriptions only (never file contents or credentials), is private to you and is a
+  hash chain with a printed fingerprint so an edit outside Ardvane shows. [What it watches on each system](docs/baseline.md).
+  The Windows collectors are tested against stand-ins, not yet on real Windows machines.
+- **Auto-run report.** `ardvane surface FOLDER` and `ardvane surface --user` (and the **Auto-run** page) list every place a
+  folder or your own AI-tool settings can run code without you typing a command: npm install scripts, editor tasks that
+  run on folder open, dev containers, git hooks, AI-agent hooks, MCP servers, status lines and pre-approvals, instruction
+  files, `.pth` files and `setup.py`, each with when it runs, why it matters and the scanner's verdict. It runs the
+  scanner's own rules (no copied patterns); "nothing flagged" never means "safe", and the report says what it does not
+  list. [Details](docs/auto-run.md).
+- **GitHub workflow audit.** The GitHub audit now reads the GitHub Actions workflows of repositories you own, read-only:
+  `pull_request_target` and `workflow_run` that run a pull request's code with secrets, command injection from
+  `github.event.*`, unpinned third-party actions, missing or `write-all` permissions, `secrets: inherit`, self-hosted
+  runners on public repositories and `id-token: write` in untrusted triggers (10 rules, each with its impact and a
+  copy-paste fix; Ardvane never edits your repositories). It includes GitHub's change that blocks `pull_request_target`
+  by default in public repositories from 2 December 2026. A workflow that could not be read is "not checked", never green.
+  [Details and the source](docs/github-workflows.md).
+- **SARIF output.** `ardvane check FOLDER --sarif FILE` (or `--format sarif`) writes SARIF 2.1.0 with stable rule ids,
+  severities and fingerprints, and the GitHub Action's new `sarif: true` input writes it for upload to code scanning
+  (permissions and an example step are in [the Action page](docs/github-action.md)). A scan that did not finish is an
+  unsuccessful run in the file, never an empty clean result. Results point at files; the scanner does not record lines.
+- **One test command.** `python run_all.py` runs every suite on macOS, Linux and Windows in a throw-away home with no git
+  configuration, shows every failure in one run and exits non-zero if anything failed; CI runs exactly that.
+- **Undo can overwrite, when you say so.** Undoing an older fix that has no recorded file hash, or a file you edited since,
+  used to be possible only from the command line. The dashboard now explains what will be overwritten, that it cannot be
+  undone, and needs you to type `overwrite`; the server checks it, and it is recorded in `ardvane log`.
+- **Safe clone fails closed.** When the scan cannot finish (it failed, or took longer than its time limit), nothing is
+  unpacked any more: the download is moved aside like a block and the clone exits 4, with how to retry with more time or
+  to clone without the check.
+- **Smaller fixes.** The machine checks now read AI-tool settings from `%APPDATA%` on Windows. The installers copy and the
+  uninstallers remove the new scripts.
+
 ## 0.14.0
 
 **Every claim made true: a scan says what it could not check, a hostile file can't hang it, pushes are checked commit by commit, and nothing that can go wrong goes wrong quietly.**

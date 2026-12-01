@@ -96,6 +96,69 @@ class BannedPhrases(unittest.TestCase):
         self.assertRegex(daily[0].lower(), r"\*\*no\*\*")
 
 
+class ZeroFifteen(unittest.TestCase):
+    """0.15: what the baseline and the auto-run report say about themselves must be what the code does."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(ROOT, "scanner"))
+        os.environ.setdefault("ARDVANE_NO_FEED", "1")
+        import baseline
+        cls.baseline = baseline
+        cls.docs = read("docs", "baseline.md")
+
+    def test_the_baseline_docs_say_what_a_baseline_is_not(self):
+        text = " ".join(self.docs.split())
+        for phrase in ("not proven clean", "A list of changes, never a verdict", "never overwritten", "Same-user malware can rewrite"):
+            self.assertIn(phrase, text)
+        for phrase in ("not proven clean", "never says the computer is safe"):      # and the program says the same itself
+            self.assertIn(phrase, self.baseline.HONEST)
+        self.assertEqual(self.baseline.OLD_AFTER_DAYS, 30)
+        self.assertIn("After 30 days", self.docs)
+
+    def test_every_shell_file_the_baseline_reads_is_in_the_docs(self):
+        for name in self.baseline.SHELL_NAMES:
+            self.assertIn("`%s`" % name, self.docs, name)
+
+    def test_every_git_setting_family_the_baseline_reads_is_in_the_docs(self):
+        for word in ("core.hooksPath", "core.fsmonitor", "core.sshCommand", "core.askPass", "init.templateDir", "credential helpers",
+                     "gpg.program", "insteadOf", "aliases that start with `!`"):
+            self.assertIn(word, self.docs, word)
+
+    def test_the_cli_and_the_readme_list_the_new_commands(self):
+        cli = read("app", "backend", "cli.py")
+        for command in ("surface", "baseline"):
+            self.assertIn('"%s":' % command, cli)
+            self.assertIn("{PROG} %s" % command, cli)
+            self.assertIn("`ardvane %s" % command, read("README.md"))
+
+    def test_the_dashboard_has_both_pages_and_the_docs_name_them(self):
+        index, dashboard = read("app", "ui", "index.html"), read("docs", "dashboard.md")
+        for page, title in (("changes", "What changed"), ("autorun", "Auto-run")):
+            self.assertIn('data-page="%s"' % page, index)
+            self.assertIn('id="page-%s"' % page, index)
+            self.assertIn("| **%s** |" % title, dashboard)
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, "app", "ui", "js", "pages", page + ".js")))
+
+    def test_the_surface_report_always_says_what_it_does_not_cover(self):
+        text = read("docs", "auto-run.md")
+        self.assertIn("does **not** mean the", text)
+        self.assertIn("## What it does not list", text)
+        import surface
+        for note in surface.NOT_COVERED:
+            self.assertTrue(note)
+        for needle in ("node_modules", "workflows", "Makefile"):
+            self.assertIn(needle, text)
+
+    def test_the_platform_table_lists_the_baseline_and_the_report(self):
+        text = read("docs", "platforms.md")
+        self.assertRegex(text, r"\| \*\*What changed\*\*[^\n]*baseline\.md")
+        self.assertRegex(text, r"\| \*\*Auto-run report\*\*[^\n]*auto-run\.md")
+        daily = [l for l in text.splitlines() if l.startswith("| **Daily check: changes since your baseline")]
+        self.assertEqual(len(daily), 1)
+        self.assertRegex(daily[0], r"\| no daily check")          # Linux has no daily check, so it cannot compare daily
+
+
 # ------------------------------------------------------------------------------------------------ numbers
 def scanner_lists():
     """(npm names, PyPI names) the scanner really knows (built-in lists only, no detection feed)."""

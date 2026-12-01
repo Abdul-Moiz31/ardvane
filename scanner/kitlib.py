@@ -84,13 +84,27 @@ def safe_output():
 CHANGES = os.path.join(DEST, "changes.jsonl")
 
 
+def tilde(path):
+    """`path` with the home folder written as ~ and forward slashes, so the same item reads the same on every system."""
+    if not path:
+        return ""
+    path = os.path.normpath(str(path))
+    if os.path.normcase(path) == os.path.normcase(HOME) or os.path.normcase(path).startswith(os.path.normcase(HOME) + os.sep):
+        path = "~" + path[len(HOME):]
+    return path.replace("\\", "/") if IS_WIN else path
+
+
+def scrub(text, limit):
+    """`text` cut to `limit` characters, without the credentials a URL or an option can carry (`//user:pass@`, `token=...`)."""
+    return re.sub(r"(?i)(token|password|secret)=\S+", r"\1=…", re.sub(r"//[^@/\s]*@", "//", str(text)))[:limit]
+
+
 def log_change(action, target="", detail=""):
     """Record one change Ardvane made, one JSON line in ~/.checkrepo/changes.jsonl (`ardvane log` shows it). Only names and
     short descriptions: never a token, a password or file contents. Logging must never break what it records."""
-    clean = lambda t, n: re.sub(r"(?i)(token|password|secret)=\S+", r"\1=…", re.sub(r"//[^@/\s]*@", "//", str(t)))[:n]
     try:
         os.makedirs(DEST, exist_ok=True)
-        line = json.dumps({"time": time.time(), "action": clean(action, 80), "target": clean(target, 200), "detail": clean(detail, 300)})
+        line = json.dumps({"time": time.time(), "action": scrub(action, 80), "target": scrub(target, 200), "detail": scrub(detail, 300)})
         fd = os.open(CHANGES, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(line + "\n")

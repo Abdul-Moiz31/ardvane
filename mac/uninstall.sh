@@ -42,7 +42,7 @@ done
 
 # 4. files (reports and quarantined downloads are kept so you can review them)
 if [ -d "$DEST" ]; then
-  rm -rf "$DEST/bin" "$DEST/hooks" "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/github-seen.json" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/indicators.signed" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/github_protect.py" "$DEST/github-rulesets.json" "$DEST/osv-cache.json" "$DEST/python" "$DEST/malware-paths.txt" "$DEST/popular-npm.txt" "$DEST/popular-pypi.txt" "$DEST/daily-check.sh" "$DEST/fingerprints.txt" "$DEST/daily-status.json" "$DEST/daily-status.json.tmp" "$DEST/launchd.log" "$DEST/__pycache__" \
+  rm -rf "$DEST/bin" "$DEST/hooks" "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/github-seen.json" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/indicators.signed" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/baseline.py" "$DEST/surface.py" "$DEST/workflow_audit.py" "$DEST/sarif.py" "$DEST/baseline" "$DEST/github_protect.py" "$DEST/github-rulesets.json" "$DEST/osv-cache.json" "$DEST/python" "$DEST/malware-paths.txt" "$DEST/popular-npm.txt" "$DEST/popular-pypi.txt" "$DEST/daily-check.sh" "$DEST/fingerprints.txt" "$DEST/daily-status.json" "$DEST/daily-status.json.tmp" "$DEST/launchd.log" "$DEST/__pycache__" \
          "$DEST/hooks-enabled" "$DEST/previous-hooksPath"
   rmdir "$DEST" 2>/dev/null
   if [ -d "$DEST" ]; then

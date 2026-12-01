@@ -13,11 +13,13 @@ The job fails on `fail-on`: danger (default), warning, or never.
 
 Configured through environment variables set by action.yml (never interpolated into a shell command):
   ARDVANE_MODE, ARDVANE_FAIL_ON, ARDVANE_REPOS (one per line), ARDVANE_UPDATE ("true": fetch the signed detection
-  list first), ARDVANE_PATH (folder to scan in checkout mode, default the workspace), GH_TOKEN, ARDVANE_MAX_SECONDS (hard
+  list first), ARDVANE_SARIF ("true": also write a SARIF 2.1.0 log for code scanning, checkout mode only; the file is
+  ARDVANE_SARIF_FILE or ardvane.sarif in RUNNER_TEMP, and its path is the `sarif-file` output), ARDVANE_PATH (folder to scan in checkout mode, default the workspace), GH_TOKEN, ARDVANE_MAX_SECONDS (hard
   time limit for the scan, default 300; a scan that doesn't finish fails the job and is never reported as clean).
 """
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -48,14 +50,27 @@ class ScanDidNotFinish(Exception):
     """The scanner timed out or failed: this is not a clean result."""
 
 
-def scan_checkout(path):
+def write_unfinished_sarif(sarif_file, why):
+    """The log for a scan that left none behind (the scanner could not even start)."""
+    import sarif
+    with open(sarif_file, "w", encoding="utf-8") as f:
+        f.write(sarif.dumps(sarif.build([], "", 4, why)))
+
+
+def sarif_path():
+    return os.environ.get("ARDVANE_SARIF_FILE") or os.path.join(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir(), "ardvane.sarif")
+
+
+def scan_checkout(path, sarif_file=None):
     """[(severity, where, file, detail)] for the checked-out code. The scanner runs as its own process with a hard time
-    limit (ARDVANE_MAX_SECONDS, default 300): a file built to stall scanners must not hold the job for hours."""
+    limit (ARDVANE_MAX_SECONDS, default 300): a file built to stall scanners must not hold the job for hours. With
+    `sarif_file` it also writes its SARIF log there (an unfinished scan is written as an unsuccessful run, never as clean)."""
     import json
     import subprocess
     limit = os.environ.get("ARDVANE_MAX_SECONDS", "").strip() or "300"
     try:
-        r = subprocess.run([sys.executable, os.path.join(HERE, "checkrepo.py"), "--json", "--max-seconds=" + limit, path],
+        cmd = [sys.executable, os.path.join(HERE, "checkrepo.py"), "--json", "--max-seconds=" + limit]
+        r = subprocess.run(cmd + (["--sarif", sarif_file] if sarif_file else []) + [path],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         out = json.loads(r.stdout)
     except (OSError, ValueError) as e:
@@ -118,6 +133,11 @@ def main():
     if mode not in MODES or fail_on not in FAIL_ON:
         print(f"::error title=Ardvane::mode must be one of {', '.join(MODES)} and fail-on one of {', '.join(FAIL_ON)}")
         return 2
+    want_sarif = os.environ.get("ARDVANE_SARIF", "false").strip().lower() == "true"
+    if want_sarif and mode != "checkout":
+        print("::error title=Ardvane::`sarif` needs mode `checkout`: the findings of every-branch mode have no file in this checkout to point at")
+        return 2
+    sarif_file = sarif_path() if want_sarif else None
     notes = [update_detections()] if os.environ.get("ARDVANE_UPDATE", "true").strip().lower() == "true" else []
     if mode == "checkout":
         path = os.environ.get("ARDVANE_PATH") or os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
@@ -125,11 +145,13 @@ def main():
             print(f"::error title=Ardvane::{escape(path)} is not a folder - check out the repository first (actions/checkout)")
             return 2
         try:
-            rows, target = scan_checkout(path), os.environ.get("GITHUB_REPOSITORY", path)
+            rows, target = scan_checkout(path, sarif_file), os.environ.get("GITHUB_REPOSITORY", path)
         except ScanDidNotFinish as e:     # never reported as clean, and not as malware either
+            if sarif_file and not os.path.isfile(sarif_file):
+                write_unfinished_sarif(sarif_file, str(e))
             print(f"::error title=Ardvane::The scan could not finish: {escape(e)}. This is NOT a clean result.")
             append("GITHUB_STEP_SUMMARY", f"## Ardvane malware scan\n\n:warning: **The scan could not finish** - {md(e)}. This is not a clean result.\n")
-            append("GITHUB_OUTPUT", "danger=0\nwarnings=0\nunfinished=true\n")
+            append("GITHUB_OUTPUT", "danger=0\nwarnings=0\nunfinished=true\n" + (f"sarif-file={sarif_file}\n" if sarif_file else ""))
             return 0 if fail_on == "never" else 4
     else:
         import github_check
@@ -155,7 +177,7 @@ def main():
         print(n)
     text, danger, warn = summary(rows, notes, mode, target)
     append("GITHUB_STEP_SUMMARY", text)
-    append("GITHUB_OUTPUT", f"danger={danger}\nwarnings={warn}\n")
+    append("GITHUB_OUTPUT", f"danger={danger}\nwarnings={warn}\n" + (f"sarif-file={sarif_file}\n" if sarif_file else ""))
     print(f"Ardvane: {danger} serious finding(s), {warn} worth a look")
     if (danger and fail_on in ("danger", "warning")) or (warn and fail_on == "warning"):
         return 1

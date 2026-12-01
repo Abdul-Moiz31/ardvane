@@ -22,12 +22,14 @@ function ago(t) {
 
 export function renderGithub() {
   if (S.ghBranches === undefined) { S.ghBranches = null; loadBranches(); }
+  if (S.ghWorkflows === undefined) { S.ghWorkflows = null; loadWorkflows(); }
   if (S.rjob === undefined) { S.rjob = null; loadReport(); }
   return [
     pageHead('GitHub', 'Make a stolen token less useful, and warn the people whose repositories you can reach.'),
     !S.data.settings.gh ? banner('warn', 'github', 'The GitHub CLI isn\'t installed',
       'Both tools below use your signed-in GitHub CLI, so your token stays inside it. Install it from cli.github.com, run gh auth login in a terminal, then come back.') : null,
     protectCard(),
+    workflowCard(),
     ownerCard(),
   ];
 }
@@ -35,6 +37,51 @@ export function renderGithub() {
 async function loadBranches() {
   try { S.ghBranches = await api('/api/github/branches'); } catch (e) { S.ghBranches = { exposed: [], protected: [], gh: false, audited: null, err: errorText(e) }; }
   rerender();
+}
+
+async function loadWorkflows() {
+  try { S.ghWorkflows = await api('/api/github/workflows'); } catch (e) { S.ghWorkflows = { state: 'none', findings: [], unchecked: [], err: errorText(e) }; }
+  rerender();
+}
+
+// ---------------------------------------------------------------------------------------------- workflow safety
+const PR_TARGET_NOTE = 'From 2 December 2026 GitHub Actions blocks pull_request_target by default in public repositories, unless an Actions event policy allows it (GitHub changelog, 2 November 2026). Private and internal repositories are not affected.';
+
+/** Weaknesses in the GitHub Actions workflows of your repositories. Read-only: the fix is text to copy, never a change Ardvane makes. */
+function workflowCard() {
+  const w = S.ghWorkflows;
+  if (!w) return card('Workflow safety', 'shield', h('div', { class: 'card-pad' }, h('div', { class: 'skeleton' })));
+  const findings = /** @type {any[]} */ (w.findings), unchecked = /** @type {any[]} */ (w.unchecked || []);
+  /** @type {(Node|null)[]} */
+  const body = [h('div', { class: 'card-pad stack' },
+    h('p', { class: 'help', text: 'Attackers get into repositories through their GitHub Actions workflows: a workflow that runs a pull request\'s code with your secrets, a third-party action that can be swapped for different code, or a token with more rights than the job needs. Ardvane reads each workflow of the repositories you own and explains what it found. It never edits your repositories.' }),
+    h('p', { class: 'help', text: PR_TARGET_NOTE }))];
+  if (w.state === 'none') {
+    body.push(h('div', { class: 'card-pad' }, banner('info', 'info', w.other_account ? 'The last check was for a different GitHub account' : 'Workflows have not been checked yet',
+      'Ardvane audits your workflows during the GitHub check of your own account, and no check has covered them yet. Turn the GitHub check on in Settings, then scan.',
+      button('Open Scan', () => { location.hash = '#scan'; }, 'btn-primary', 'radar'))));
+  } else {
+    const covered = `${plural(w.workflows, 'workflow')} in ${plural(w.repos, 'repository', 'repositories')} you administer, ${ago(w.checked_at)}`;
+    if (!findings.length && !unchecked.length) body.push(h('div', { class: 'card-pad' }, banner('ok', 'shieldCheck', 'No workflow weakness found', `Read ${covered}.`)));
+    else if (!findings.length) body.push(h('div', { class: 'card-pad' }, banner('warn', 'alert', 'Nothing found, but some workflows could not be read', `Read ${covered}. The ones below were not checked, so they are not counted as safe.`)));
+    else body.push(h('div', { class: 'card-pad' }, banner('warn', 'alert', `${plural(findings.length, 'weakness', 'weaknesses')} found`, `Read ${covered}.`)));
+  }
+  if (findings.length) {
+    body.push(h('div', { class: 'list' }, findings.slice(0, 50).map(f => h('div', { class: 'list-row' },
+      h('div', { class: 'row-icon ' + (f.severity === 'DANGER' ? 'danger' : 'warn') }, icon(f.severity === 'DANGER' ? 'shieldAlert' : 'alert')),
+      h('div', { class: 'grow' }, h('div', { class: 'title mono', text: `${f.repo}  ${f.path}` }), h('div', { class: 'desc', text: f.impact }),
+        h('div', { class: 'desc', text: 'Fix: ' + f.fix })),
+      button('Copy fix', async () => { try { await navigator.clipboard.writeText(f.fix); toast('Fix copied'); } catch (e) { showError(e); } }, 'btn-sm btn-ghost', 'file')))));
+    if (findings.length > 50) body.push(h('div', { class: 'card-pad help', text: `…and ${findings.length - 50} more.` }));
+  }
+  if (unchecked.length) {
+    body.push(h('div', { class: 'section-head', text: 'Not checked' }));
+    body.push(h('div', { class: 'list' }, unchecked.slice(0, 20).map(u => h('div', { class: 'list-row' },
+      h('div', { class: 'row-icon warn' }, icon('alert')),
+      h('div', { class: 'grow' }, h('div', { class: 'title mono', text: `${u.repo}  ${u.path}` }), h('div', { class: 'desc', text: `Not checked: ${u.reason}` }))))));
+  }
+  if (w.err) body.push(h('div', { class: 'card-pad' }, banner('warn', 'alert', 'Couldn\'t read the last check', w.err)));
+  return card('Workflow safety', 'shield', h('div', {}, body));
 }
 
 // ---------------------------------------------------------------------------------------------- block force pushes

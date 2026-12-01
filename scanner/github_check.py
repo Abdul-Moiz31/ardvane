@@ -575,7 +575,8 @@ def hours_ago(then):
 
 
 def audit_account(client, repos, result, now=None, force=False, login=""):
-    """Self-hosted runners, deploy keys, webhooks, pending invitations, SSH keys and force-push protection.
+    """Self-hosted runners, deploy keys, webhooks, pending invitations, SSH keys, force-push protection and the weaknesses in
+    each repository's workflows (workflow_audit.py).
     The result is remembered for a day per account (`login`): another account never sees it."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     login = (login or "").lower()
@@ -586,12 +587,14 @@ def audit_account(client, repos, result, now=None, force=False, login=""):
         progress("phase", text="account audit: using today's result (it runs once a day)")
         result["findings"] += [f for f in cache.get("findings", []) if isinstance(f, list) and len(f) == 3]
         result["notes"] += cache.get("notes", [])
-        result["notes"].append(f"the account audit (runners, keys, webhooks, force pushes) was {hours_ago(cache.get('time', 0))}; "
+        result["notes"].append(f"the account audit (runners, keys, webhooks, workflows, force pushes) was {hours_ago(cache.get('time', 0))}; "
                                "it re-runs after 20 hours, or at once with --rescan")
         result["exposed"] = cache.get("exposed", [])
         result["unchecked"] = cache.get("unchecked", [])
+        result["workflows"] = cache.get("workflows") or empty_workflows()
         result["audited_at"] = cache.get("time")
         return
+    import workflow_audit
     found, notes = [], []
     owned = [r for r in repos if (r.get("permissions") or {}).get("admin") and not r.get("archived")][:AUDIT_MAX_REPOS]
     def one(r):
@@ -622,6 +625,8 @@ def audit_account(client, repos, result, now=None, force=False, login=""):
             if isinstance(inv, dict):
                 who = (inv.get("invitee") or {}).get("login", "?")
                 out.append(["WARNING", name, f"pending invitation for {who} to collaborate ({inv.get('permissions', '?')}) - cancel it unless you sent it"])
+        workflows = workflow_audit.audit_repo(client, r, _probe, _why)
+        out += [[f["severity"], name, f"{f['path']}: {f['impact']} Fix: {f['fix']}"] for f in workflows["findings"]]
         branch = r.get("default_branch") or "main"
         rules, kind = _probe(client, f"/repos/{name}/rules/branches/{branch}")
         open_, unchecked = False, None
@@ -633,14 +638,19 @@ def audit_account(client, repos, result, now=None, force=False, login=""):
                 unchecked = _why(kind)
             else:
                 open_ = not (isinstance(prot, dict) and not (prot.get("allow_force_pushes") or {}).get("enabled"))
-        return out, open_, unchecked
+        return out, open_, unchecked, workflows
 
     from concurrent.futures import ThreadPoolExecutor
     unprotected, exposed, unchecked = [], [], []
+    workflows = empty_workflows()
     progress("phase", text=f"auditing {len(owned)} repositories you administer", total=len(owned))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for i, (r, (out, open_, why)) in enumerate(zip(owned, pool.map(one, owned))):
+        for i, (r, (out, open_, why, wf)) in enumerate(zip(owned, pool.map(one, owned))):
             found += out
+            workflows["repos"] += 1
+            workflows["workflows"] += wf["workflows"]
+            workflows["findings"] += [dict(f, repo=r["full_name"]) for f in wf["findings"]]
+            workflows["unchecked"] += [dict(u, repo=r["full_name"]) for u in wf["unchecked"]]
             if why:
                 unchecked.append({"repo": r["full_name"], "reason": why})
             if open_:
@@ -671,17 +681,43 @@ def audit_account(client, repos, result, now=None, force=False, login=""):
     if unchecked:
         notes.append(f"force-push protection was NOT checked for {len(unchecked)} of {len(owned)} repositories "
                      f"(e.g. {unchecked[0]['repo']}: {unchecked[0]['reason']}) - they are not counted as protected")
+    if workflows["unchecked"]:
+        first = workflows["unchecked"][0]
+        notes.append(f"workflows were NOT fully checked in {len({u['repo'] for u in workflows['unchecked']})} of {len(owned)} repositories "
+                     f"(e.g. {first['repo']} {first['path']}: {first['reason']}) - they are not counted as clean")
     if len([r for r in repos if (r.get('permissions') or {}).get('admin')]) > AUDIT_MAX_REPOS:
         notes.append(f"the account audit covered the first {AUDIT_MAX_REPOS} repositories you administer")
     stamp = time.time()
     write_json(AUDIT_FILE, {"time": stamp, "login": login, "findings": found, "notes": notes, "exposed": exposed,
-                            "unchecked": unchecked, "admin": len(owned)})
+                            "unchecked": unchecked, "workflows": workflows, "admin": len(owned)})
     result["findings"] += found
     result["notes"] += notes
     result["exposed"] = exposed
     result["unchecked"] = unchecked
+    result["workflows"] = workflows
     result["audited_at"] = stamp
     result["audited"] = len(owned)
+
+
+def empty_workflows():
+    """The workflow audit's part of a result: repositories audited, workflow files read, findings, what could not be read."""
+    return {"repos": 0, "workflows": 0, "findings": [], "unchecked": []}
+
+
+def workflow_state(login=None):
+    """What the last audit can honestly say about workflows: {state, checked_at, ...} plus the empty_workflows() fields.
+    state: "none" (no audit yet, or one of another account, or one from before workflows were audited), "findings",
+    "partial" (nothing found, but something could not be read) or "clean" (every workflow of every repository was read)."""
+    cache = read_json(AUDIT_FILE, {})
+    other = bool(login and cache.get("login") is not None and str(cache.get("login", "")).lower() != str(login).lower() and login != CI_LOGIN)
+    saved = cache.get("workflows")
+    if not cache.get("time") or other or not isinstance(saved, dict):
+        return dict(empty_workflows(), state="none", checked_at=None, other_account=other)
+    state = dict(empty_workflows(), **{k: saved[k] for k in empty_workflows() if k in saved})
+    findings = [f for f in state["findings"] if isinstance(f, dict) and f.get("rule")]
+    unchecked = [u for u in state["unchecked"] if isinstance(u, dict) and u.get("repo")]
+    return dict(state, findings=findings, unchecked=unchecked, checked_at=cache["time"], other_account=False,
+                state="findings" if findings else "partial" if unchecked else "clean")
 
 
 def account_path(user, login, owned_only=False):

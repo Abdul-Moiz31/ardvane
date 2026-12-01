@@ -17,6 +17,9 @@ ends with a `Coverage:` line that says what was not checked on your system:
 5. **All your git projects** with `checkrepo`, plus your Downloads folder.
 6. **Your protections** — git hooks still on, the kit's files unmodified (SHA-256 fingerprints), npm `ignore-scripts`,
    editor automatic tasks off, editor extensions installed in the last 24 hours, macOS SIP / Gatekeeper.
+7. **Changes since your baseline** — only once you have run `ardvane baseline save`: start-up items, shell files, git
+   settings and AI-tool settings that were added, removed or changed since, each explained in a sentence (see
+   [What changed](baseline.md)). If the comparison cannot run, the report says so instead of saying nothing changed.
 
 It ends with one line — `ALL CLEAN`, `Clean, N item(s) worth a look` or `ACTION NEEDED` — shows a notification,
 and saves the full report to `~/.checkrepo/reports/YYYY-MM-DD.txt`. After each run it also writes

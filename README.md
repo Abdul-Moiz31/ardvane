@@ -78,6 +78,8 @@ The dashboard opens in your browser and runs **only on your computer**. Press **
 | `ardvane scan` | Read-only scan of this computer and your projects (`--quick` for machine checks only) |
 | `ardvane check <folder>` | Scan one folder before you open it: a download, a coding test, a colleague's repo |
 | `ardvane check-github <owner/repo>` | Scan every branch of GitHub repositories without cloning them |
+| `ardvane surface <folder>` | List everything in a folder that can run code by itself (install scripts, editor tasks, git hooks, AI-tool hooks and MCP servers); `--user` does the same for your own AI-tool settings |
+| `ardvane baseline save` / `diff` | Remember the start-up items, shell files, git settings and AI-tool settings on this computer, then see what changed since |
 | `ardvane update-detections` | Download the latest signed detection list now (scans and the daily check do this anyway) |
 | `ardvane protect` | Turn on protection (`--dry-run` shows every change first) |
 | `ardvane unprotect` | Remove protection and restore your previous settings |
@@ -119,15 +121,17 @@ and on Windows (beta) the matching `.ps1` files in `windows/`.
 | **Blocks infected code** | `git clone` typed in a terminal checks a repository *before* its files are written; `git pull` / `checkout` warn you; `git push` scans every commit being pushed and is blocked if one contains malware, or if the scan cannot finish |
 | **Hardens your tools** | VS Code / Cursor can't auto-run code when you open a folder; npm packages can't run install scripts |
 | **Fixes, with undo** | Fixes what's safe to fix (editor and npm settings, switched-off protection, malware in known locations), **ask first** by default or **automatic** if you choose. Malware files are moved to quarantine, not deleted; undo puts them back, and refuses if you have edited the file since. A stopped process cannot be restarted |
+| **What changed** | Saves a baseline of everything that starts by itself (start-up items, shell start-up files, git settings that run programs, AI-tool settings), then lists what was added, removed or changed since, with a plain explanation of each. It is trusted as of the day you save it, not proven clean, and a list of changes never says the computer is safe ([what it watches on each system](docs/baseline.md)) |
+| **Auto-run report** | Lists every place a folder, or your own AI-tool settings, can run code without you typing a command: install scripts, editor tasks, dev containers, git hooks, AI-agent hooks and MCP servers, instruction files, with when each runs, why it matters and the scanner's verdict ([auto-run](docs/auto-run.md)) |
 | **To-do list** | Every finding becomes a short checklist; a real infection opens the recovery checklist; a later scan checks that your fix worked |
 | **Safe install** | `npm`, `npx`, `pnpm`, `yarn`, `bun` and `pip` check every package an install would add against known malware (Ardvane's list plus OSV.dev's malicious-package database), and ask first about a package created this week, a release by a first-time publisher, or a name one typo from a popular package |
-| **GitHub check** | Audits up to 100 of the repositories you administer, at most once every 20 hours (self-hosted runners, new deploy keys and SSH keys, suspicious webhooks, pending invitations, repositories a stolen token could force-push; anything it could not read is shown as "not checked"), warns about many repos pushed at once and scans recently pushed repos, plus every branch of any repos you choose. Shown live while a scan runs. The dashboard offers to turn it on when the GitHub CLI is signed in; your token stays in the GitHub CLI |
+| **GitHub check** | Audits up to 100 of the repositories you administer, at most once every 20 hours (self-hosted runners, risky workflows, new deploy keys and SSH keys, suspicious webhooks, pending invitations, repositories a stolen token could force-push; anything it could not read is shown as "not checked"), warns about many repos pushed at once and scans recently pushed repos, plus every branch of any repos you choose. Shown live while a scan runs. The dashboard offers to turn it on when the GitHub CLI is signed in; your token stays in the GitHub CLI |
 | **Block force pushes** | One click adds a GitHub ruleset to each of your repositories a stolen token could force-push: no force pushes, no deleting the default branch, undo any time |
 | **Tell the owner** | For a repository shared with you that carries malware: scans every branch and writes the report its owner needs, to copy, save or open as an issue |
 | **Open safely** | Scans a coding test, then opens it in a throwaway container that shares none of your files or keys, and deletes it when you leave. Starts Docker for you if it isn't running (Docker or Podman needed) |
 | **Secrets** | Finds AWS, npm, GitHub CLI, Docker, git and other credentials in plain text files and walks you off them, step by step. Never shows or edits a secret |
 | **Daily check** | macOS and Windows only (Linux has no scheduled check). Runs at the time you choose, notices if malware switched your protection off, and shows a notification. The dashboard warns you if it has stopped running. On macOS it runs through the Ardvane app so you can allow Documents, Desktop and Downloads once |
-| **GitHub Action** | The same scanner on every push and pull request, and every branch every night, for teammates and branches nobody opens locally: pinned to a full commit hash ([how](docs/github-action.md)) |
+| **GitHub Action** | The same scanner on every push and pull request, and every branch every night, for teammates and branches nobody opens locally: pinned to a full commit hash, with SARIF output for GitHub code scanning ([how](docs/github-action.md)) |
 | **Guides** | Every attack explained, and step-by-step recovery: cut off access, clean repositories, rotate secrets, harden |
 
 <a id="how-it-protects-you"></a>
@@ -205,13 +209,13 @@ ardvane/
   attacks, ClickFix, EtherHiding
 - [If you're infected](docs/after-a-scan/if-danger-found.md) · [Cleaning GitHub repositories](docs/after-a-scan/clean-github-repos.md) ·
   [Secrets rotation](docs/after-a-scan/secrets-rotation-checklist.md) · [Hardening checklist](docs/after-a-scan/hardening-checklist.md)
-- Reference: [What each system gets](docs/platforms.md) · [Dashboard](docs/dashboard.md) · [checkrepo](docs/checkrepo.md) · [Daily check](docs/daily-routine.md) · [Infected packages](docs/infected-packages.md)
+- Reference: [What each system gets](docs/platforms.md) · [What changed](docs/baseline.md) · [Auto-run](docs/auto-run.md) · [Workflow audit](docs/github-workflows.md) · [Dashboard](docs/dashboard.md) · [checkrepo](docs/checkrepo.md) · [Daily check](docs/daily-routine.md) · [Infected packages](docs/infected-packages.md)
 
 ## Contributing
 
 Contributions are very welcome, especially **Windows test reports**, **new malicious packages or indicators** (with a
 link to the public report) and **false-alarm reports**. Read [CONTRIBUTING.md](CONTRIBUTING.md), fork, branch, and open a
-pull request; every change needs a test.
+pull request; every change needs a test. Run every test with `python run_all.py`.
 
 Found a security problem in Ardvane itself? Please report it privately; see [SECURITY.md](SECURITY.md).
 

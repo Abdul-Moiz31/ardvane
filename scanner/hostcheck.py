@@ -52,7 +52,10 @@ TOOL_DIRS = {".npm", ".nvm", ".volta", ".bun", ".deno", ".cargo", ".local", ".py
 
 def agent_configs():
     """AI coding-agent config files in your home folder that start commands."""
-    sup = os.path.join(HOME, "Library", "Application Support") if IS_MAC else os.path.join(HOME, ".config")
+    if kitlib.IS_WIN:
+        sup = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+    else:
+        sup = os.path.join(HOME, "Library", "Application Support") if IS_MAC else os.path.join(HOME, ".config")
     return [os.path.join(HOME, p) for p in (".claude/settings.json", ".claude/settings.local.json", ".claude.json",
                                             ".cursor/mcp.json", ".codeium/windsurf/mcp_config.json", ".gemini/settings.json")] \
         + [os.path.join(sup, p) for p in ("Claude/claude_desktop_config.json", "Code/User/mcp.json", "Cursor/User/mcp.json")]

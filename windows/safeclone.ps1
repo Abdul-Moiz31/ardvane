@@ -1,6 +1,7 @@
 # Ardvane - safe clone for Windows PowerShell (BETA: not yet tested on real Windows).
 # Clones WITHOUT writing project files, scans a private copy, and only writes the files if clean.
-# If malware is found, no project files are written and the download goes to the Recycle Bin.
+# If malware is found, no project files are written and the download goes to the Recycle Bin. If the scan cannot
+# finish (exit 4) the clone is treated the same way: an unchecked repository is not a clean one.
 # Called by the `git` function the installer adds to your PowerShell profile:
 #     & safeclone.ps1 <clone arguments...>
 # Plain $args on purpose (no param block), so options like -b / -c / -o reach git untouched.
@@ -60,19 +61,32 @@ if ($passthrough -or -not $GitExe -or -not $py -or -not (Test-Path $Checkrepo) -
     & $GitExe clone @CloneArgs; exit $LASTEXITCODE
 }
 
-function Block-Clone($why) {
+function Move-Download {
     try {
         Add-Type -AssemblyName Microsoft.VisualBasic
         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory((Resolve-Path $dest).Path, 'OnlyErrorDialogs', 'SendToRecycleBin')
-        $where = 'the Recycle Bin'
+        return 'the Recycle Bin'
     } catch {
         $q = Join-Path $HOME '.checkrepo\quarantine'; New-Item -ItemType Directory -Force -Path $q | Out-Null
         Move-Item $dest (Join-Path $q ("BLOCKED-" + (Split-Path $dest -Leaf) + "-" + (Get-Date -Format 'yyyyMMdd-HHmmss')))
-        $where = $q
+        return $q
     }
+}
+$cloneCommand = "git.exe clone " + (($CloneArgs | ForEach-Object { if ($_ -match '\s') { "'$_'" } else { $_ } }) -join ' ')
+
+function Block-Clone($why) {
+    $where = Move-Download
     Write-Host "CLONE BLOCKED - malware found. $why The download was moved to $where." -ForegroundColor Red
-    Write-Host ("   If you are 100% sure this is a false alarm: git.exe clone " + (($CloneArgs | ForEach-Object { if ($_ -match '\s') { "'$_'" } else { $_ } }) -join ' '))
+    Write-Host "   If you are 100% sure this is a false alarm: $cloneCommand"
     exit 1
+}
+
+# exit code 4: the scanner failed or timed out - never clean, never malware, so fail closed like a block
+function Stop-Unchecked($why) {
+    $where = Move-Download
+    Write-Host "CLONE NOT COMPLETED - the malware scan could not finish, so this repository was NOT checked. $why The download was moved to $where." -ForegroundColor Red
+    Write-Host "   To clone without the check (the post-clone hook still scans and warns): $cloneCommand"
+    exit 4
 }
 
 # --- 1. clone without checking out any files ---
@@ -95,7 +109,7 @@ try {
 }
 if ($out) { ($out -join "`n").Replace($tmp, "$dest (not unpacked)") | Write-Host }
 if ($rc -eq 1) { Block-Clone 'No project files were written.' }
-if ($rc -eq 4) { Write-Host "Ardvane: the malware scan could not finish, so this clone was NOT checked. Run: checkrepo `"$dest`"" -ForegroundColor Yellow }
+if ($rc -eq 4) { Stop-Unchecked 'No project files were written.' }
 
 # --- 3. clean -> write the files; with submodules, scan again after they are fetched ---
 & $GitExe -C $dest reset -q --hard HEAD
@@ -105,7 +119,7 @@ if ($recurse) {
     $src = $LASTEXITCODE
     if ($out2) { $out2 | Write-Host }
     if ($src -eq 1) { Block-Clone 'A submodule contains malware.' }
-    if ($src -eq 4) { Write-Host 'Ardvane: the submodule scan could not finish, so they were NOT checked.' -ForegroundColor Yellow }
+    if ($src -eq 4) { Stop-Unchecked 'The submodules could not be checked.' }
     if ($src -eq 2) { $rc = 2 }
 }
 if ($rc -eq 2) { Write-Host '(cloned, but see the warnings above)' -ForegroundColor Yellow }

@@ -66,6 +66,60 @@ workflow runs in, so give it a [fine-grained token](https://github.com/settings/
             my-org/docs
 ```
 
+## Findings in the Security tab (code scanning)
+
+Set `sarif: true` and the Action also writes a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+file and returns its path as the `sarif-file` output. Sending it to GitHub is a separate step of yours, so you choose
+and pin the uploader yourself:
+
+```yaml
+name: ardvane
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # required to upload SARIF
+      actions: read            # only needed in private repositories
+    steps:
+      - uses: actions/checkout@<full commit hash of the actions/checkout release you trust>   # vX.Y.Z
+      - id: ardvane
+        uses: Abdul-Moiz31/ardvane@<full commit hash of the Ardvane release>                   # vX.Y.Z
+        with:
+          sarif: true
+      - uses: github/codeql-action/upload-sarif@<full commit hash of the codeql-action release you trust>   # vX.Y.Z
+        if: ${{ !cancelled() }}
+        with:
+          sarif_file: ${{ steps.ardvane.outputs.sarif-file }}
+          category: ardvane
+```
+
+The permissions are those GitHub documents for uploading SARIF
+([source, read 1 December 2026](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/uploading-a-sarif-file-to-github)):
+`security-events: write` for every workflow, `actions: read` for private repositories, and `contents: read` to check
+the code out. On private and internal repositories, code scanning needs GitHub Code Security (or Advanced Security) to
+be turned on for the repository; without it the upload step fails.
+
+What the file contains, and what it does not:
+
+- One rule per Ardvane rule (`ardvane/<rule>`), one result per finding, pointing at the **file**. Ardvane does not
+  record line numbers, so none are shown and none are invented.
+- Malware (DANGER) is level `error` with a security severity of 9.0; unusual settings (WARNING) are level `warning`
+  with 5.0. A rule that fired at both levels takes the higher severity for that run.
+- The same finding in the same file keeps the same fingerprint, so code scanning shows it once across runs.
+- A scan that **did not finish** is written as an unsuccessful run with an error notice, never as an empty (clean)
+  result, and the job fails with exit code 4 as before. Files that could not be read are listed as notices.
+- `sarif` works with `mode: checkout` only. In `all-branches` mode the findings belong to other branches, not to
+  files in this checkout, so the Action refuses the combination instead of pointing results at the wrong files.
+- `if: ${{ !cancelled() }}` on the upload step makes it run even when the scan step failed the job, so findings reach
+  the Security tab exactly when they matter.
+
+On the command line: `ardvane check FOLDER --sarif results.sarif` writes the file, and `ardvane check FOLDER --format sarif`
+prints it. (`ardvane scan` checks a whole computer, not one repository, so it has no SARIF output.)
+
 ## Options
 
 | Input | Default | |
@@ -74,9 +128,10 @@ workflow runs in, so give it a [fine-grained token](https://github.com/settings/
 | `fail-on` | `danger` | Fail on `danger`, on `warning` as well, or `never`. |
 | `repositories` | | `all-branches` only: more repositories, one per line (`owner/name` or a link). |
 | `token` | `github.token` | Token for the GitHub API. |
+| `sarif` | `false` | `checkout` only: also write a SARIF file (output `sarif-file`) for code scanning. |
 | `update-detections` | `true` | Fetch Ardvane's signed detection list first, or use the built-in detections only. |
 
-Outputs: `danger` and `warnings` (numbers of findings), for later steps.
+Outputs: `danger` and `warnings` (numbers of findings), and `sarif-file` (the SARIF path, when `sarif` is on), for later steps.
 
 ## Trust
 
@@ -92,4 +147,4 @@ Outputs: `danger` and `warnings` (numbers of findings), for later steps.
 - **Read-only.** The scanner only reads files and runs git with its hooks and `core.fsmonitor` turned off. File names
   from the scanned repository are escaped before they reach the job log, so a crafted name can't inject workflow
   commands.
-- **Minimal permissions.** `contents: read` is all it needs.
+- **Minimal permissions.** `contents: read` is all the Action itself needs; only your upload step needs `security-events: write`.

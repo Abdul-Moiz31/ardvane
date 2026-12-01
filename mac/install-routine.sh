@@ -24,7 +24,7 @@ mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
 cp "$HERE/daily-check.sh" "$DEST/daily-check.sh" && chmod 755 "$DEST/daily-check.sh"
 # fingerprints of the protection files (re-run this script after you update the kit)
 : > "$DEST/fingerprints.txt"
-for f in "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/github_protect.py" "$DEST/malware-paths.txt" "$DEST/hooks/dispatch" "$DEST/bin/git-safeclone" "$DEST/bin/safe-install" "$DEST/python" "$DEST/daily-check.sh"; do
+for f in "$DEST/checkrepo.py" "$DEST/kitlib.py" "$DEST/github_check.py" "$DEST/autofix.py" "$DEST/feed.py" "$DEST/ed25519.py" "$DEST/safeinstall.py" "$DEST/hostcheck.py" "$DEST/baseline.py" "$DEST/surface.py" "$DEST/workflow_audit.py" "$DEST/sarif.py" "$DEST/github_protect.py" "$DEST/malware-paths.txt" "$DEST/hooks/dispatch" "$DEST/bin/git-safeclone" "$DEST/bin/safe-install" "$DEST/python" "$DEST/daily-check.sh"; do
   [ -f "$f" ] && echo "$(shasum -a 256 "$f" | cut -d' ' -f1) $f" >> "$DEST/fingerprints.txt"
 done
 # Through the Ardvane app's daily-check helper when it is installed: macOS then asks once whether *Ardvane Daily Check*

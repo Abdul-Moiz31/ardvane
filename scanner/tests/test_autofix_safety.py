@@ -193,6 +193,44 @@ class Undo(Base):
         with open(path) as f:
             self.assertEqual(json.load(f), {"editor.fontSize": 14, "task.allowAutomaticTasks": "on"})
 
+    def test_a_refused_undo_says_it_could_be_forced_and_needs_force_agrees(self):
+        path = make_editor_settings()
+        e = autofix.apply("editor:Code")
+        self.assertFalse(autofix.needs_force(e["id"]), "untouched: undo needs no force")
+        with open(path, "a") as f:
+            f.write("\n")
+        self.assertTrue(autofix.needs_force(e["id"]))
+        with self.assertRaises(autofix.NeedsForce):
+            autofix.undo(e["id"])
+        self.assertTrue(issubclass(autofix.NeedsForce, ValueError), "callers that catch ValueError keep working")
+
+    def test_an_entry_without_a_recorded_hash_needs_force(self):
+        path = make_editor_settings()
+        e = autofix.apply("editor:Code")
+        hist = autofix._history()
+        for entry in hist:
+            del entry["undo"]["after_sha256"]
+        kitlib.write_json(autofix.HISTORY, hist)
+        self.assertTrue(autofix.needs_force(e["id"]))
+        with self.assertRaises(autofix.NeedsForce) as cm:
+            autofix.undo(e["id"])
+        self.assertIn("older version", str(cm.exception))
+        autofix.undo(e["id"], force=True)
+        with open(path) as f:
+            self.assertEqual(json.load(f)["task.allowAutomaticTasks"], "on")
+
+    def test_needs_force_refuses_what_cannot_be_undone_or_is_forged(self):
+        with self.assertRaises(LookupError):
+            autofix.needs_force("no-such-entry")
+        make_editor_settings()
+        e = autofix.apply("editor:Code")
+        autofix.undo(e["id"])
+        with self.assertRaises(LookupError):
+            autofix.needs_force(e["id"])
+        Undo.forge(self, "editor", {"path": "/etc/hosts", "backup": None, "after_sha256": "0"})
+        with self.assertRaises(ValueError):
+            autofix.needs_force("forged1")
+
     def test_undo_of_a_cleanup_after_a_later_edit_is_refused(self):
         root = os.path.join(SANDBOX, "code", "p")
         os.makedirs(root)
