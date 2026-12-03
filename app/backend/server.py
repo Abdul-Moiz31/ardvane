@@ -67,7 +67,8 @@ def current_findings():
     job = App.job
     if job and job.finished and not job.cancelled:
         for sec in job.state()["sections"]:
-            found += [tasks.finding(i["level"], i["text"], i["path"], job.finished, "scan") for i in sec["items"]]
+            scope = reports.scope_of(sec["title"])
+            found += [tasks.finding(i["level"], i["text"], i["path"], job.finished, "scan", scope) for i in sec["items"]]
     return found
 
 

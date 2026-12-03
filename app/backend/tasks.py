@@ -5,14 +5,16 @@ Rules
   * The first DANGER also opens the recovery checklist (tasks_catalog.INCIDENT), in the guide's order: isolate first, then
     cut off access. While a token-watcher finding is open, "cut off access" shows a warning and can't be marked done.
   * Marked a finding as fixed, but a later scan or daily check still finds it? The task reopens and says so.
-  * A warning about a state (a folder it can't read, a setting) closes itself once a newer daily check no longer finds
-    it. Warnings about an event ("changed in the last 24 hours") and every DANGER stay until you mark them done.
+  * A warning about a state (a folder it can't read, a setting) closes itself once a newer check that looks at the same
+    thing no longer finds it: a newer daily check for what a daily check found, a newer scan for what a scan found (a quick
+    scan only for what is on this computer, not in your projects). Warnings about an event ("changed in the last 24 hours") and every DANGER stay until you mark them done.
   * Setup tasks complete themselves when the protection they ask for is on, and reopen if it's switched off.
   * Routine checks come back every N days.
 
 Only progress is stored (~/.checkrepo/tasks.json); titles and steps always come from the catalog.
 """
 import json
+import os
 import re
 import threading
 import time
@@ -53,16 +55,23 @@ EVENT_RE = re.compile(r"in (?:the )?last 24 ?h|new/changed startup item|changed 
                       r"installed/updated|pushed within one hour", re.I)
 
 
-def finding(level, text, path="", seen=0.0, source=""):
-    """A finding as the to-do list sees it. The key matches the scan's own key, so hiding a warning works everywhere."""
-    return {"key": short_hash(text), "level": level, "text": text, "path": path, "seen": seen, "source": source}
+def finding(level, text, path="", seen=0.0, source="", scope=""):
+    """A finding as the to-do list sees it. The key matches the scan's own key, so hiding a warning works everywhere.
+    scope: "projects" for what was found in your projects, "machine" for what was found on this computer ("" = work it out)."""
+    return {"key": short_hash(text), "level": level, "text": text, "path": path, "seen": seen, "source": source, "scope": scope}
+
+
+RECENT_SCANS = 10          # how many of the newest scan reports are read to see what a later scan covered
 
 
 def latest_checks():
-    """{"daily": time, "scan": time} of the newest report of each kind (0 when there is none)."""
-    out = {"daily": 0.0, "scan": 0.0}
+    """{"daily": time, "scan": time, "scans": [...]}: the newest report of each kind (0 when there is none), and what each
+    of the newest scans looked at: [{"time", "projects", "folders"}] (see reports.coverage)."""
+    out = {"daily": 0.0, "scan": 0.0, "scans": []}
     for r in reports.list_all():
         out[r["kind"]] = max(out.get(r["kind"], 0.0), r["time"])
+        if r["kind"] == "scan" and len(out["scans"]) < RECENT_SCANS:
+            out["scans"].append(dict(reports.coverage(reports.read(r["id"]) or ""), time=r["time"]))
     return out
 
 
@@ -72,23 +81,56 @@ def findings_from_reports():
     for kind in ("daily", "scan"):
         latest = next((r for r in reports.list_all() if r["kind"] == kind), None)
         text = reports.read(latest["id"]) if latest else None
-        for level, line in reports.findings(text or ""):
-            out.append(finding(level, line, seen=latest["time"], source=kind))
+        for level, line, scope in reports.scoped_findings(text or ""):
+            out.append(finding(level, line, seen=latest["time"], source=kind, scope=scope))
     return out
 
 
+PROJECT_TEXT_RE = re.compile(r"^(?:INFECTED|DANGER in|worth a look|could not scan|malicious package)", re.I)
+GITHUB_TEXT_RE = re.compile(r"^(?:[\w.-]+/[\w.-]+: |Couldn't check @)")
+
+
+def _scope(t):
+    """"projects", "github" or "machine". Tasks made before the scope was recorded are told apart by their wording."""
+    if t.get("scope"):
+        return t["scope"]
+    text = t.get("text", "")
+    return "github" if GITHUB_TEXT_RE.match(text) else "projects" if t.get("path") and PROJECT_TEXT_RE.match(text) else "machine"
+
+
+def _covered_since(t, scans):
+    """Did a scan finished after this task was last seen look at what it is about? A scan of the computer covers machine
+    findings (a quick scan too); a scan of your projects covers a project finding only if it scanned that folder."""
+    seen, path, scope = t.get("seen", 0), os.path.normpath(t["path"]) if t.get("path") else "", _scope(t)
+    for s in scans:
+        if s["time"] <= seen or scope == "github":          # a scan checks GitHub only when asked, and does not say so in its report
+            continue
+        if scope == "machine":
+            return True
+        if s["projects"] and s["folders"] and path and any(path == f or path.startswith(f + os.sep) for f in map(os.path.normpath, s["folders"])):
+            return True
+    return False
+
+
 def _gone(t, checked):
-    """A state warning the newest daily check no longer reports. Only the daily check counts: it always covers the
-    same things, while a quick scan skips projects. Older tasks don't know their source: then the newest daily check
-    and the newest scan must both be newer."""
+    """A state warning that a newer check which looks at the same thing no longer reports.
+    A daily check always covers the same things, so a newer daily check closes what a daily check found. A scan closes what a
+    scan found, but only if it looked there: a quick scan skips your projects, and a scan of some folders skips the rest.
+    Older tasks don't know their source: then the newest daily check and the newest scan must both be newer."""
     if t.get("level") != "warn" or EVENT_RE.search(t.get("text", "")):
         return False
     seen, source = t.get("seen", 0), t.get("source", "")
-    if source == "daily":
-        return checked.get("daily", 0) > seen
     if source == "":
         return checked.get("daily", 0) > seen and checked.get("scan", 0) > seen
-    return False
+    if source == "daily" and checked.get("daily", 0) > seen:
+        return True
+    return ("scan" in t.get("seen_by", ()) or source == "scan") and _covered_since(t, checked.get("scans", ()))
+
+
+def _superseded(f, t, checked):
+    """A finding from a daily report that a newer scan, which looked at it, no longer reports: the old daily report must not
+    keep it open. Only for what a scan has itself reported before (so it is something a scan can find)."""
+    return bool(t) and f.get("source") == "daily" and "scan" in t.get("seen_by", ()) and _covered_since(dict(t, seen=f["seen"]), checked.get("scans", ()))
 
 
 def sync(found, protection, dismissed, now=None, checked=None):
@@ -100,6 +142,7 @@ def sync(found, protection, dismissed, now=None, checked=None):
         tasks = data["tasks"]
         changed = False
 
+        found = [f for f in found if not (f["level"] == "warn" and _superseded(f, tasks.get("f-" + f["key"]), checked or {}))]
         for f in found:
             if f["level"] not in ("danger", "warn"):
                 continue
@@ -110,11 +153,18 @@ def sync(found, protection, dismissed, now=None, checked=None):
                 if hidden:
                     continue
                 tasks[tid] = {"kind": "finding", "level": f["level"], "text": f["text"], "path": f["path"], "created": now,
-                              "seen": f["seen"], "source": f.get("source", ""), "steps_done": [], "done_at": None}
+                              "seen": f["seen"], "source": f.get("source", ""), "scope": f.get("scope", ""), "seen_by": [f.get("source", "")],
+                              "steps_done": [], "done_at": None}
                 changed = True
                 continue
             if f.get("source") and f.get("source") != t.get("source") and not t.get("source"):
                 t["source"] = f["source"]
+                changed = True
+            if f.get("source") and f["source"] not in t.get("seen_by", ()):
+                t["seen_by"] = t.get("seen_by", []) + [f["source"]]
+                changed = True
+            if f.get("scope") and not t.get("scope"):
+                t["scope"] = f["scope"]
                 changed = True
             if f["seen"] > t.get("seen", 0):
                 t["seen"] = f["seen"]

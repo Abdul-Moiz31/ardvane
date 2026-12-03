@@ -425,10 +425,96 @@ class Tasks(unittest.TestCase):
         keep = [tasks.finding("warn", "new/changed startup item: /Library/LaunchAgents/x.plist", seen=self.now, source="daily"),
                 tasks.finding("warn", "~/.zshrc changed — check it contains nothing you didn't add", seen=self.now, source="daily"),
                 tasks.finding("danger", "found: ~/.n2", seen=self.now, source="daily"),
-                tasks.finding("warn", "worth a look: ~/code/x", seen=self.now, source="scan")]       # a quick scan skips projects
+                tasks.finding("warn", "worth a look: ~/code/x", seen=self.now, source="scan", scope="projects")]       # a quick scan skips projects
         tasks.sync(keep, self.PROTECTION_OFF, set(), now=self.now, checked={"daily": self.now, "scan": self.now})
         data = tasks.sync([], self.PROTECTION_OFF, set(), now=self.now + 99, checked={"daily": self.now + 50, "scan": self.now + 50})
         self.assertTrue(all(not data["tasks"]["f-" + f["key"]]["done_at"] for f in keep))
+
+    # ---- a re-scan closes what it no longer finds (the reported "to-dos stay after I fixed them")
+    def scan_finding(self, text, path="", scope="machine", seen=None):
+        return tasks.finding("warn", text, path, seen=seen or self.now, source="scan", scope=scope)
+
+    def scan(self, offset, projects=True, folders=("/home/me",)):
+        return {"time": self.now + offset, "projects": projects, "folders": list(folders) if folders is not None else None}
+
+    def still_open(self, finding, scans, found=()):
+        tasks.sync([finding], self.PROTECTION_OFF, set(), now=self.now)
+        data = tasks.sync(list(found), self.PROTECTION_OFF, set(), now=self.now + 100, checked={"daily": 0, "scan": 0, "scans": scans})
+        return not data["tasks"]["f-" + finding["key"]]["done_at"]
+
+    def test_a_machine_warning_from_a_scan_closes_when_a_newer_scan_no_longer_reports_it(self):
+        f = self.scan_finding("Gatekeeper is OFF")
+        self.assertFalse(self.still_open(f, [self.scan(10, projects=False)]), "even a quick scan checks the computer")
+        self.assertEqual(tasks._load()["tasks"]["f-" + f["key"]]["resolution"], "gone")
+
+    def test_it_stays_open_while_no_newer_scan_exists_or_the_scan_still_reports_it(self):
+        f = self.scan_finding("Gatekeeper is OFF")
+        self.assertTrue(self.still_open(f, []))
+        self.assertTrue(self.still_open(f, [self.scan(-5)]), "an older scan says nothing about now")
+        self.assertTrue(self.still_open(f, [self.scan(10)], found=[dict(f, seen=self.now + 10)]), "still reported")
+
+    def test_a_project_warning_needs_a_scan_that_looked_in_that_folder(self):
+        f = self.scan_finding("worth a look: ~/code/app — x", "/home/me/code/app", "projects")
+        self.assertTrue(self.still_open(f, [self.scan(10, projects=False)]), "a quick scan skips projects")
+        self.assertTrue(self.still_open(f, [self.scan(10, folders=("/home/other",))]), "it scanned other folders")
+        self.assertTrue(self.still_open(f, [self.scan(10, folders=None)]), "a report that does not say what it scanned covers nothing")
+        self.assertFalse(self.still_open(f, [self.scan(10, folders=("/home/me/code",))]))
+
+    def test_a_project_warning_reopens_when_a_later_scan_finds_it_again(self):
+        f = self.scan_finding("worth a look: ~/code/app — x", "/home/me/code/app", "projects")
+        tid = "f-" + f["key"]
+        tasks.sync([f], self.PROTECTION_OFF, set(), now=self.now)
+        tasks.sync([], self.PROTECTION_OFF, set(), now=self.now + 50, checked={"scans": [self.scan(10)]})
+        self.assertEqual(tasks._load()["tasks"][tid]["resolution"], "gone")
+        data = tasks.sync([dict(f, seen=self.now + 60)], self.PROTECTION_OFF, set(), now=self.now + 60, checked={"scans": [self.scan(10)]})
+        self.assertIsNone(data["tasks"][tid]["done_at"])
+        self.assertIn("found this again", data["tasks"][tid]["reopened"])
+
+    def test_github_findings_and_event_warnings_and_dangers_are_never_closed_by_a_scan(self):
+        keep = [self.scan_finding("me/repo: runner x", scope="github"), self.scan_finding("editor extension installed/updated in last 24h: a.b"),
+                tasks.finding("danger", "found: ~/.n2", seen=self.now, source="scan", scope="machine")]
+        older = tasks.finding("warn", "me/old: webhook y", seen=self.now, source="scan")          # an older task: no scope recorded
+        data = tasks.sync(keep + [older], self.PROTECTION_OFF, set(), now=self.now)
+        data["tasks"]["f-" + older["key"]].pop("scope")
+        tasks._save(data)
+        data = tasks.sync([], self.PROTECTION_OFF, set(), now=self.now + 99, checked={"scans": [self.scan(50)]})
+        self.assertTrue(all(not data["tasks"]["f-" + f["key"]]["done_at"] for f in keep + [older]))
+
+    def test_an_old_daily_report_cannot_keep_open_what_a_newer_scan_no_longer_finds(self):
+        f = self.scan_finding("Gatekeeper is OFF")
+        tid = "f-" + f["key"]
+        tasks.sync([f, dict(f, source="daily", seen=self.now - 5)], self.PROTECTION_OFF, set(), now=self.now)
+        daily_again = dict(f, source="daily", seen=self.now - 5)                  # yesterday's daily report still lists it
+        data = tasks.sync([daily_again], self.PROTECTION_OFF, set(), now=self.now + 100, checked={"daily": self.now - 5, "scans": [self.scan(10, projects=False)]})
+        self.assertEqual(data["tasks"][tid]["resolution"], "gone")
+
+    def test_a_daily_only_finding_is_not_closed_by_a_scan_that_cannot_find_it(self):
+        f = tasks.finding("warn", "git hooks are not enabled (you kept your own hooks folder)", seen=self.now, source="daily", scope="machine")
+        tasks.sync([f], self.PROTECTION_OFF, set(), now=self.now)
+        data = tasks.sync([f], self.PROTECTION_OFF, set(), now=self.now + 100, checked={"daily": self.now, "scans": [self.scan(10)]})
+        self.assertIsNone(data["tasks"]["f-" + f["key"]]["done_at"])
+
+    def test_scan_reports_say_what_they_covered_and_findings_know_their_section(self):
+        full = ("\n7. Your projects (every git repository + loose downloads)\n  ⚠️  worth a look: ~/code/app — x\n"
+                "\n9. Built-in protections\n  ⚠️  Firewall is off\nScanned folders: ~ | /data/work\nCoverage: not checked here: x. Detection list: age unknown.\n")
+        self.assertEqual(reports.scoped_findings(full), [("warn", "worth a look: ~/code/app — x", "projects"), ("warn", "Firewall is off", "machine")])
+        cov = reports.coverage(full)
+        self.assertEqual((cov["projects"], cov["folders"]), (True, [os.path.expanduser("~"), "/data/work"]))
+        quick = "\n7. Your projects\n  skipped\nCoverage: not checked here: your projects and installed packages (quick scan), x.\n"
+        self.assertEqual(reports.coverage(quick), {"projects": False, "folders": None})
+        self.assertEqual(reports.coverage("7. Your projects\n  skipped\n")["projects"], False)
+        self.assertEqual(reports.scope_of("GitHub"), "github")
+
+    def test_latest_checks_reads_what_the_newest_scans_covered(self):
+        os.makedirs(config.SCANS, exist_ok=True)
+        path = os.path.join(config.SCANS, "scan-report-2026-12-01-1000.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("RESULT: CLEAN\nScanned folders: ~/code\nCoverage: x.\n")
+        self.addCleanup(os.remove, path)
+        future = time.time() + 3600                      # the newest report, whatever other tests left in this folder
+        os.utime(path, (future, future))
+        newest = tasks.latest_checks()["scans"][0]
+        self.assertEqual((newest["projects"], newest["folders"], newest["time"]), (True, [os.path.expanduser("~/code")], future))
 
     def test_older_tasks_without_a_source_need_both_report_kinds_to_be_newer(self):
         w = tasks.finding("warn", "scanned 0 repositories — nothing was checked", seen=self.now)

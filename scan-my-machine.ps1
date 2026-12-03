@@ -187,6 +187,7 @@ if ($script:danger -gt 0) {
     $code = 1
 } elseif ($script:warn -gt 0) { Say "RESULT: no malware found - $($script:warn) item(s) worth a look (often harmless - read each line above)." 'Yellow'; $code = 2 }
 else { Say 'RESULT: CLEAN - no signs of this malware.' 'Green'; $code = 0 }
+Say ("Scanned folders: " + ((@($Roots) | ForEach-Object { $_ -replace [regex]::Escape($HOME), '~' }) -join ' | '))
 Say "Coverage: not checked on Windows yet: $gaps. $age."
 Say "Protect yourself from now on:  $Protect"
 [IO.File]::WriteAllLines($Report, $lines, $Utf8NoBom)

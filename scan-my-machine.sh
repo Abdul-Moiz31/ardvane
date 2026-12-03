@@ -256,6 +256,7 @@ else gaps="no daily scheduler, editors other than VS Code and Cursor, and system
 [ $QUICK -eq 1 ] && gaps="your projects and installed packages (quick scan), $gaps"
 age="$([ -n "$PY" ] && [ -f "$KIT/scanner/feed.py" ] && "$PY" "$KIT/scanner/feed.py" status 2>/dev/null | head -n 1)"
 case "$age" in "Detection list:"*) ;; *) age="Detection list: age unknown" ;; esac
+say "Scanned folders: $(printf '%s | ' "${ROOTS[@]/#$HOME/~}" | sed 's/ | $//')"
 say "Coverage: not checked here: $gaps. $age."
 say "Protect yourself from now on (scans every clone/pull/push automatically):  $PROTECT"
 say "${D}Report saved: $REPORT${X}"
