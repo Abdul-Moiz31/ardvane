@@ -34,6 +34,35 @@ def findings(text):
     return [("danger" if m.group(1) in ("🛑", "[DANGER]") else "warn", m.group(2)) for m in FINDING_RE.finditer(text)]
 
 
+HEADING_RE = re.compile(r"^\s*\d+\.\s+(.+?)\s*$", re.M)
+PROJECT_SECTION_RE = re.compile(r"projects|packages", re.I)
+FOLDERS_RE = re.compile(r"^Scanned folders: (.+)$", re.M)
+
+
+def scope_of(title):
+    """What a scan or daily-check section looks at: "projects" (your projects and the packages in them), "github" (your GitHub
+    account, which a scan only checks when asked) or "machine" (this computer)."""
+    return "github" if title.strip().lower().startswith("github") else "projects" if PROJECT_SECTION_RE.search(title) else "machine"
+
+
+def scoped_findings(text):
+    """[(level, message, scope)] for every finding line of a report; scope is what its section looks at (see scope_of)."""
+    headings = [(m.start(), m.group(1)) for m in HEADING_RE.finditer(text)]
+    out = []
+    for m in FINDING_RE.finditer(text):
+        title = next((t for pos, t in reversed(headings) if pos < m.start()), "")
+        out.append(("danger" if m.group(1) in ("🛑", "[DANGER]") else "warn", m.group(2), scope_of(title)))
+    return out
+
+
+def coverage(text):
+    """What a scan report looked at: {"projects": its projects were scanned (not a quick scan), "folders": the folders it
+    scanned, or None when the report does not say (older reports: then nothing is assumed to be covered)}."""
+    quick = re.search(r"\(quick scan\)", text) is not None or re.search(r"^\s*\d+\.\s+.*projects.*\n\s*(?:\S+\s+)?skipped", text, re.I | re.M) is not None
+    m = FOLDERS_RE.search(text)
+    return {"projects": not quick, "folders": [os.path.expanduser(f.strip()) for f in m.group(1).split(" | ") if f.strip()] if m else None}
+
+
 def list_all(limit=400):
     rows = []
     for kind, (folder, pattern) in FOLDERS.items():

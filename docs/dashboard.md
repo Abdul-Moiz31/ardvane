@@ -61,6 +61,11 @@ Scans tell you what's wrong; the to-do list makes sure something is done about i
   clean the computer, clean the repositories, rotate secrets, in that order.
 - **Fixes are verified.** If you mark something as done but a later scan or daily check still finds it, the task comes
   back and tells you so.
+- **Warnings close themselves once they are gone.** After you fix something, run a scan: a warning that a newer check, which
+  looked at the same place, no longer reports is closed ("gone"), and it comes back if a later check finds it again. A quick
+  scan only counts for what is on this computer, not for your projects; a scan of some folders only counts for those folders;
+  GitHub findings, warnings about something that happened in a time window (such as a change in the last 24 hours) and every
+  DANGER stay until you mark them done.
 - **Warnings you recognise** can be marked "It's mine". They're hidden from future results.
 - **Setup steps** (protection, daily check, 2FA, Vigilant mode, rulesets, hardware-backed SSH keys) tick themselves off
   where the dashboard can see they're done.

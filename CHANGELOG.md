@@ -3,6 +3,17 @@
 Each version's section becomes its GitHub release notes automatically. To release, raise `VERSION` in
 `app/backend/config.py`, add a section here, and merge the pull request.
 
+## 0.15.1
+
+**To-do items now close themselves after a re-scan once what they warned about is fixed.**
+
+- A warning found by a scan stayed on the to-do list for ever, even after you fixed it and scanned again: only the daily
+  check could close it, and an older daily report could keep it open too. A scan now closes a warning it no longer reports,
+  as long as it looked there: a quick scan counts for what is on this computer but not for your projects, a scan of some folders
+  counts only for those folders (scan reports now say which, in a "Scanned folders:" line, and older reports without it are
+  never assumed to cover a project), and GitHub findings, event warnings and every DANGER still stay until you close them.
+  A closed warning comes back if a later check finds it again. [Details](docs/dashboard.md).
+
 ## 0.15.0
 
 **What changed since last time, what can run by itself, and a workflow audit: the trust surface, written down.**
